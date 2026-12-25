@@ -1,0 +1,783 @@
+import SwiftUI
+import AppKit
+
+private let cyan = Color(red: 0.30, green: 0.91, blue: 0.90)
+private let coral = Color(red: 1, green: 0.43, blue: 0.39)
+private let card = Color(red: 0.13, green: 0.13, blue: 0.13)
+private let brass = Color(red: 0.91, green: 0.68, blue: 0.38)
+private let plinth = LinearGradient(colors: [
+    Color(red: 0.27, green: 0.26, blue: 0.24),
+    Color(red: 0.15, green: 0.15, blue: 0.15),
+    Color(red: 0.10, green: 0.10, blue: 0.10)
+], startPoint: .topLeading, endPoint: .bottomTrailing)
+
+@main
+struct DJMaxApp: App {
+    @StateObject private var model: DJModel
+    @StateObject private var midi: MIDIController
+
+    init() {
+        let model = DJModel()
+        _model = StateObject(wrappedValue: model)
+        _midi = StateObject(wrappedValue: MIDIController(model: model))
+    }
+
+    var body: some Scene {
+        WindowGroup {
+            ContentView(model: model, midi: midi)
+                .preferredColorScheme(.dark)
+                .frame(minWidth: 1050, minHeight: 820)
+        }
+        .windowStyle(.titleBar)
+    }
+}
+
+struct ContentView: View {
+    @ObservedObject var model: DJModel
+    @ObservedObject var midi: MIDIController
+    @State private var showMIDI = false
+    @State private var showAudio = false
+    @State private var section = "DJ"
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Picker("Section", selection: $section) {
+                Text("DJ").tag("DJ")
+                Text("Liste").tag("Liste")
+                Text("Enregistreur").tag("Enregistreur")
+                Text("Configuration").tag("Configuration")
+            }
+            .pickerStyle(.segmented)
+            .frame(width: 560)
+            .padding(.top, 12)
+
+            ZStack {
+                dj
+                    .opacity(section == "DJ" ? 1 : 0)
+                    .allowsHitTesting(section == "DJ")
+                    .accessibilityHidden(section != "DJ")
+                PlaylistView()
+                    .opacity(section == "Liste" ? 1 : 0)
+                    .allowsHitTesting(section == "Liste")
+                    .accessibilityHidden(section != "Liste")
+                RecorderView()
+                    .opacity(section == "Enregistreur" ? 1 : 0)
+                    .allowsHitTesting(section == "Enregistreur")
+                    .accessibilityHidden(section != "Enregistreur")
+                if section == "Configuration" {
+                    configuration
+                }
+            }
+        }
+        .background(Color(red: 0.055, green: 0.048, blue: 0.043))
+        .sheet(isPresented: $showMIDI) { MIDIView(midi: midi) }
+        .sheet(isPresented: $showAudio) { AudioOutputsView(model: model) }
+    }
+
+    private var configuration: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Configuration").font(.title.bold())
+            Text("Configure les sorties audio et le contrôleur MIDI.").foregroundStyle(.secondary)
+            HStack {
+                Button("Configurer l’audio") { showAudio = true }
+                Button("Configurer le MIDI") { showMIDI = true }
+            }
+            Text(midi.status).font(.caption).foregroundStyle(.secondary)
+            Spacer()
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private var dj: some View {
+        VStack(spacing: 10) {
+            HStack(alignment: .center) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(alignment: .lastTextBaseline, spacing: 8) {
+                        Text("DJMAX").font(.system(size: 28, weight: .black, design: .rounded)).tracking(3)
+                        if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
+                            Text("v\(version)").font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
+                    Text("ANALOG SOUL · DIGITAL CONTROL").font(.system(size: 10, weight: .bold)).tracking(2).foregroundStyle(brass)
+                }
+                Spacer()
+                Text(midi.status).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                Button("Audio") { showAudio = true }.buttonStyle(.bordered)
+                Button("MIDI") { showMIDI = true }.buttonStyle(.bordered)
+                Button("Ajouter un dossier") { model.addFolder() }.buttonStyle(.borderedProminent).tint(cyan).foregroundStyle(.black)
+            }
+            VStack(spacing: 5) {
+                DetailedWaveformView(deck: model.a, label: "A", color: cyan)
+                DetailedWaveformView(deck: model.b, label: "B", color: coral)
+            }
+            .padding(10)
+            .background(card, in: RoundedRectangle(cornerRadius: 12))
+            HStack(alignment: .top, spacing: 14) {
+                DeckView(label: "A", color: cyan, deck: model.a, other: model.b, model: model) { showAudio = true }
+                mixer
+                DeckView(label: "B", color: coral, deck: model.b, other: model.a, model: model) { showAudio = true }
+            }
+            library
+        }
+        .padding(16)
+    }
+
+    private var mixer: some View {
+        VStack(spacing: 13) {
+            Text("DJMAX · MIXER").font(.caption.bold()).tracking(2).foregroundStyle(brass)
+            Image(systemName: "waveform.path").font(.system(size: 25)).foregroundStyle(.white.opacity(0.7))
+            Spacer()
+            Text("CASQUE").font(.system(size: 11, weight: .bold)).foregroundStyle(.secondary)
+            Slider(value: $model.headphoneVolume, in: 0...1)
+                .disabled(!model.headphoneEnabled || model.headphoneError != nil)
+                .help("Volume de pré-écoute au casque.")
+            if !model.headphoneEnabled || model.headphoneError != nil {
+                Button("Configurer l’audio") { showAudio = true }.font(.caption)
+            }
+            Text("CROSSFADER").font(.system(size: 11, weight: .bold)).tracking(1).foregroundStyle(.secondary)
+            HStack {
+                Text("A").foregroundStyle(cyan)
+                Slider(value: $model.crossfader, in: 0...1).tint(.white)
+                Text("B").foregroundStyle(coral)
+            }.font(.caption.bold())
+            Text("Puissance constante").font(.system(size: 11)).foregroundStyle(.secondary)
+        }
+        .padding(14).frame(width: 175, height: 380)
+        .background(plinth, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(.white.opacity(0.12), lineWidth: 1))
+    }
+
+    private var library: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("BIBLIOTHÈQUE").font(.headline).tracking(1)
+                    Text(model.message).font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                TextField("Rechercher", text: $model.libraryQuery).textFieldStyle(.roundedBorder).frame(width: 210)
+                Picker("Trier", selection: $model.librarySort) {
+                    ForEach(LibrarySort.allCases) { sort in
+                        Text(sort.title).tag(sort)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 140)
+                .help("Trier la bibliothèque par nom ou par BPM.")
+                Text("\(model.tracks.count) titres").font(.caption).foregroundStyle(.secondary)
+            }
+            HStack {
+                Text("TITRE").frame(maxWidth: .infinity, alignment: .leading)
+                Text("BPM").frame(width: 70)
+                Text("CALCUL").frame(width: 75)
+                Text("CHARGER").frame(width: 120)
+            }.font(.system(size: 10, weight: .bold)).tracking(1).foregroundStyle(.secondary)
+            Divider()
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 3) {
+                        ForEach(model.visibleTracks) { track in
+                            TrackRow(track: track, model: model).id(track.id)
+                        }
+                    }
+                }
+                .onChange(of: model.selectedTrackID) { id in
+                    if let id { proxy.scrollTo(id, anchor: .center) }
+                }
+            }
+        }
+        .padding(16).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(card, in: RoundedRectangle(cornerRadius: 16))
+    }
+}
+
+struct TrackRow: View {
+    let track: Track
+    @ObservedObject var model: DJModel
+    @State private var bpmText = ""
+    @State private var bpmEdited = false
+    @State private var confirmingRemoval = false
+
+    var body: some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Text(track.name).lineLimit(1)
+                    if model.playedTrackIDs.contains(track.id) {
+                        Label("JOUÉ", systemImage: "checkmark.circle.fill")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(Color(red: 0.55, green: 0.92, blue: 0.68))
+                            .fixedSize()
+                            .help("Joué au moins 15 secondes pendant ce set.")
+                    }
+                    if track.bpmIsEstimated == true {
+                        Text("AUTO").font(.system(size: 9, weight: .bold)).foregroundStyle(brass)
+                            .help("BPM estimé automatiquement : à vérifier.")
+                    }
+                }
+                if let error = model.bpmAnalysisErrors[track.id] {
+                    Text(error).font(.caption2).foregroundStyle(.orange).lineLimit(2)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .onTapGesture { model.selectedTrackID = track.id }
+            TextField("—", text: Binding(
+                get: { bpmText },
+                set: { value in
+                    bpmText = value
+                    bpmEdited = true
+                    model.cancelBPMCalculation(for: track.id, notice: "Calcul annulé : BPM en cours de modification.")
+                }
+            ))
+                .textFieldStyle(.roundedBorder).frame(width: 70)
+                .onSubmit { saveBPM() }
+                .help("Saisir le BPM puis appuyer sur Entrée. Vider pour effacer.")
+            Button {
+                guard !bpmEdited else {
+                    model.message = "Valide d’abord le BPM saisi avec Entrée."
+                    return
+                }
+                model.calculateBPM(for: track.id)
+            } label: {
+                Group {
+                    if model.calculatingBPM.contains(track.id) {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Text("Calculer")
+                    }
+                }.frame(width: 59)
+            }
+            .disabled(model.calculatingBPM.contains(track.id))
+            .help("Estimer le BPM à partir du fichier et remplacer la valeur actuelle.")
+            Button("A") { model.selectedTrackID = track.id; model.a.load(track) }.tint(cyan)
+            Button("B") { model.selectedTrackID = track.id; model.b.load(track) }.tint(coral)
+            Button { confirmingRemoval = true } label: { Image(systemName: "minus.circle") }
+                .help("Retirer de la bibliothèque")
+        }
+        .padding(.vertical, 4)
+        .background(model.selectedTrackID == track.id ? cyan.opacity(0.15) : Color.clear, in: RoundedRectangle(cornerRadius: 5))
+        .onAppear { bpmText = track.bpm.map { String(format: "%.1f", $0) } ?? "" }
+        .onChange(of: track.bpm) { value in
+            if !bpmEdited { bpmText = value.map { String(format: "%.1f", $0) } ?? "" }
+        }
+        .alert("Retirer ce morceau de DJMax ?", isPresented: $confirmingRemoval) {
+            Button("Retirer", role: .destructive) { model.remove(track.id) }
+            Button("Annuler", role: .cancel) {}
+        } message: {
+            Text("Le fichier audio est conservé. Ses BPM et hotcues seront effacés et les platines qui le jouent seront arrêtées.")
+        }
+    }
+
+    private func saveBPM() {
+        let value = bpmText.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: ".")
+        if value.isEmpty { bpmEdited = false; model.setBPM(nil, for: track.id); return }
+        guard let bpm = Double(value), bpm.isFinite, (40...240).contains(bpm) else {
+            model.message = "BPM invalide : saisis une valeur entre 40 et 240."
+            return
+        }
+        bpmEdited = false
+        model.setBPM(bpm, for: track.id)
+        model.message = "BPM enregistré pour « \(track.name) »."
+    }
+}
+
+struct DeckView: View {
+    let label: String
+    let color: Color
+    @ObservedObject var deck: Deck
+    @ObservedObject var other: Deck
+    @ObservedObject var model: DJModel
+    let configureAudio: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("DECK \(label)").font(.caption.bold()).tracking(2).foregroundStyle(color)
+                Spacer()
+                Text(deck.track?.bpm.map { String(format: "%.1f BPM", $0 * deck.rate) } ?? "BPM —")
+                    .font(.system(.headline, design: .monospaced)).foregroundStyle(color)
+            }
+            Text(deck.track?.name ?? "Choisis un morceau").font(.headline).lineLimit(1)
+            HStack(spacing: 15) {
+                VinylPlatter(deck: deck, color: color)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(time(deck.position)).font(.system(.title2, design: .monospaced).bold())
+                    Text("SUR \(time(deck.duration))").font(.caption).foregroundStyle(.secondary)
+                    HStack {
+                        Button(deck.playing ? "PAUSE" : "LECTURE") { deck.toggle() }
+                            .buttonStyle(.borderedProminent).tint(color).foregroundStyle(.black)
+                        Button(deck.syncArmed ? "SYNC ✓" : "SYNC") { model.sync(deck, to: other) }
+                            .help("Aligne le tempo et les beats sur l’autre platine en lecture.")
+                    }
+                    HStack(spacing: 5) {
+                        Button("CALER GRILLE") { model.setBeat(deck) }
+                            .font(.system(size: 10, weight: .bold))
+                            .help("Place un beat à la position actuelle. Saisis ou corrige le BPM dans la bibliothèque.")
+                        Button((label == "A" ? model.cueA : model.cueB) ? "CASQUE ✓" : "CASQUE") {
+                            if model.headphoneEnabled && model.headphoneError == nil {
+                                model.toggleHeadphone(deck)
+                            } else {
+                                configureAudio()
+                            }
+                        }
+                        .font(.system(size: 10, weight: .bold))
+                        .help(model.headphoneEnabled && model.headphoneError == nil
+                              ? "Écoute cette platine au casque indépendamment de son volume et du crossfader."
+                              : "Configurer les sorties ampli et casque.")
+                    }
+                    HStack(spacing: 5) {
+                        ForEach([4, 8], id: \.self) { beats in
+                            Button("LOOP \(beats)") { deck.toggleLoop(beats) }
+                                .font(.system(size: 10, weight: .bold))
+                                .buttonStyle(.borderedProminent)
+                                .tint(deck.loop?.beats == beats ? color : Color.gray.opacity(0.35))
+                                .foregroundStyle(deck.loop?.beats == beats ? Color.black : Color.white)
+                                .help("Boucle de \(beats) temps calée sur la grille. Cliquer à nouveau pour arrêter.")
+                        }
+                    }
+                    Text(deck.beatStatus).font(.system(size: 9)).foregroundStyle(.secondary).lineLimit(2)
+                }
+            }
+            WaveformView(deck: deck, color: color)
+            Slider(value: Binding(get: { deck.position }, set: { deck.seek($0) }), in: 0...max(deck.duration, 0.01))
+                .tint(color).disabled(deck.track == nil)
+            HStack(spacing: 5) {
+                ForEach(0..<4, id: \.self) { slot in
+                    Button {
+                        model.cue(slot, deck: deck)
+                    } label: {
+                        Text("CUE \(slot + 1)").font(.system(size: 10, weight: .bold)).frame(maxWidth: .infinity).padding(.vertical, 5)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(deck.track?.cues[slot] != nil ? color.opacity(0.8) : Color.gray.opacity(0.35))
+                    .contextMenu { Button("Effacer ce hotcue") { model.cue(slot, deck: deck, clear: true) } }
+                    .help("Premier clic : mémoriser. Clic suivant : rappeler. Clic droit : effacer.")
+                }
+            }
+            HStack {
+                control("VOL", value: $deck.volume, range: 0...1, text: "\(Int(deck.volume * 100)) %")
+                control("LF", value: $deck.low, range: -24...12, text: "\(Int(deck.low)) dB")
+                control("MID", value: $deck.mid, range: -24...12, text: "\(Int(deck.mid)) dB")
+                control("HF", value: $deck.high, range: -24...12, text: "\(Int(deck.high)) dB")
+            }
+            if let error = deck.error { Text(error).font(.caption).foregroundStyle(.orange).lineLimit(2) }
+        }
+        .padding(14).frame(maxWidth: .infinity, minHeight: 380, alignment: .topLeading)
+        .background(plinth, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(.white.opacity(0.14), lineWidth: 1))
+    }
+
+    private func control(_ title: String, value: Binding<Double>, range: ClosedRange<Double>, text: String) -> some View {
+        VStack(spacing: 3) {
+            HStack { Text(title); Spacer(); Text(text) }.font(.system(size: 11, weight: .bold)).foregroundStyle(.secondary)
+            Slider(value: value, in: range).tint(color)
+        }
+    }
+
+    private func time(_ seconds: Double) -> String {
+        let value = max(0, Int(seconds.isFinite ? seconds : 0))
+        return String(format: "%02d:%02d", value / 60, value % 60)
+    }
+}
+
+struct VinylPlatter: View {
+    @ObservedObject var deck: Deck
+    let color: Color
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(LinearGradient(colors: [.white.opacity(0.65), .gray, .black], startPoint: .topLeading, endPoint: .bottomTrailing))
+                .frame(width: 164, height: 164)
+            Circle().fill(Color(white: 0.06)).frame(width: 154, height: 154)
+            ForEach(0..<8, id: \.self) { ring in
+                Circle().stroke(Color.white.opacity(ring.isMultiple(of: 2) ? 0.10 : 0.045), lineWidth: 1)
+                    .frame(width: CGFloat(148 - ring * 9), height: CGFloat(148 - ring * 9))
+            }
+            Group {
+                if let artwork = deck.artwork {
+                    Image(nsImage: artwork).resizable().scaledToFill()
+                } else {
+                    ZStack {
+                        Circle().fill(Color(red: 0.80, green: 0.75, blue: 0.63))
+                        VStack(spacing: 2) {
+                            Text("DJMAX").font(.system(size: 9, weight: .black)).foregroundStyle(.black)
+                            Text("33⅓ RPM").font(.system(size: 7, weight: .bold)).foregroundStyle(.black.opacity(0.7))
+                        }
+                    }
+                }
+            }
+            .frame(width: 61, height: 61).clipShape(Circle())
+            .rotationEffect(.degrees(deck.position * 200))
+            .animation(.linear(duration: 0.1), value: deck.position)
+            .help(deck.artworkStatus.isEmpty ? "Pochette du morceau" : deck.artworkStatus)
+            Circle().stroke(color.opacity(0.8), lineWidth: 2).frame(width: 62, height: 62)
+            Circle().fill(Color(white: 0.7)).frame(width: 8, height: 8)
+            Circle().fill(.black).frame(width: 3, height: 3)
+            Canvas { context, _ in
+                var arm = Path()
+                arm.move(to: CGPoint(x: 147, y: 18))
+                arm.addLine(to: CGPoint(x: 151, y: 25))
+                arm.addLine(to: CGPoint(x: 147, y: 84))
+                arm.addLine(to: CGPoint(x: 133, y: 114))
+                context.stroke(arm, with: .color(.black.opacity(0.65)), style: StrokeStyle(lineWidth: 8, lineCap: .round, lineJoin: .round))
+                context.stroke(arm, with: .color(Color(white: 0.75)), style: StrokeStyle(lineWidth: 4, lineCap: .round, lineJoin: .round))
+                context.fill(Path(ellipseIn: CGRect(x: 140, y: 11, width: 16, height: 16)), with: .color(Color(white: 0.55)))
+                context.fill(Path(roundedRect: CGRect(x: 128, y: 111, width: 13, height: 17), cornerRadius: 2), with: .color(Color(white: 0.2)))
+            }
+            .frame(width: 164, height: 164).allowsHitTesting(false)
+        }
+        .frame(width: 164, height: 164)
+        .accessibilityLabel("Platine vinyle \(deck.track?.name ?? "vide")")
+    }
+}
+
+private func drawLoopHighlight(context: inout GraphicsContext, size: CGSize, loop: Range<Double>?,
+                               start: Double, duration: Double) {
+    guard size.width > 0, size.height > 0,
+          let visible = DJMath.visibleLoopRange(loop, start: start, duration: duration) else { return }
+    let left = size.width * visible.lowerBound
+    let right = size.width * visible.upperBound
+    let width = min(size.width, max(2, right - left))
+    let x = min(max(0, (left + right - width) / 2), size.width - width)
+    let rect = CGRect(x: x, y: 0, width: width, height: size.height)
+    context.fill(Path(rect), with: .color(.orange.opacity(0.28)))
+    context.stroke(Path(rect.insetBy(dx: 0.5, dy: 0.5)), with: .color(.orange.opacity(0.95)), lineWidth: 1)
+}
+
+struct DetailedWaveformView: View {
+    @ObservedObject var deck: Deck
+    let label: String
+    let color: Color
+    @State private var visibleSeconds: Double = 32
+
+    var body: some View {
+        HStack(spacing: 8) {
+            VStack(spacing: 4) {
+                Text("DECK \(label)").font(.system(size: 11, weight: .heavy)).foregroundStyle(color)
+                Text("\(Int(visibleSeconds)) s").font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary)
+                HStack(spacing: 10) {
+                    Button("−") { visibleSeconds = min(32, visibleSeconds * 2) }
+                        .disabled(visibleSeconds >= 32).help("Dézoomer la forme d’onde")
+                    Button("+") { visibleSeconds = max(2, visibleSeconds / 2) }
+                        .disabled(visibleSeconds <= 2).help("Zoomer la forme d’onde")
+                }.buttonStyle(.borderless)
+            }.frame(width: 76)
+            GeometryReader { geometry in
+                ZStack {
+                    RoundedRectangle(cornerRadius: 5).fill(Color.black.opacity(0.75))
+                    if deck.waveform.isEmpty {
+                        Text(deck.track == nil ? "CHARGE UN MORCEAU" : deck.waveformStatus)
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                    } else {
+                        Canvas { context, size in
+                            let start = deck.position - visibleSeconds / 2
+                            if let track = deck.track, let bpm = track.bpm, let offset = track.beatOffset,
+                               bpm.isFinite, offset.isFinite, (40...240).contains(bpm) {
+                                let period = 60 / bpm
+                                let first = Int(ceil((max(start, 0) - offset) / period))
+                                let last = Int(floor((min(start + visibleSeconds, deck.duration) - offset) / period))
+                                if first <= last {
+                                    for beat in first...last {
+                                        let x = size.width * (offset + Double(beat) * period - start) / visibleSeconds
+                                        context.fill(Path(CGRect(x: x, y: 0, width: 1, height: size.height)), with: .color(brass.opacity(0.55)))
+                                    }
+                                }
+                            }
+                            let bars = max(1, Int(size.width / 2))
+                            let step = size.width / CGFloat(bars)
+                            if deck.duration > 0 {
+                                for bar in 0..<bars {
+                                    let t0 = start + Double(bar) / Double(bars) * visibleSeconds
+                                    let t1 = start + Double(bar + 1) / Double(bars) * visibleSeconds
+                                    guard t1 > 0, t0 < deck.duration else { continue }
+                                    let count = deck.waveform.count
+                                    let lower = min(count - 1, max(0, Int(max(t0, 0) / deck.duration * Double(count))))
+                                    let upper = min(count, max(lower + 1, Int(ceil(min(t1, deck.duration) / deck.duration * Double(count)))))
+                                    let peak = deck.waveform[lower..<upper].max() ?? 0
+                                    let height = max(1, CGFloat(peak) * (size.height - 10))
+                                    let rect = CGRect(x: CGFloat(bar) * step, y: (size.height - height) / 2,
+                                                      width: max(1, step - 0.6), height: height)
+                                    context.fill(Path(rect), with: .color(color.opacity(t0 <= deck.position ? 0.9 : 0.52)))
+                                }
+                                drawLoopHighlight(context: &context, size: size, loop: deck.loopTimeRange,
+                                                  start: start, duration: visibleSeconds)
+                                if let track = deck.track {
+                                    for cue in track.cues.compactMap({ $0 }) where cue >= start && cue <= start + visibleSeconds {
+                                        let x = size.width * (cue - start) / visibleSeconds
+                                        context.fill(Path(CGRect(x: x, y: 0, width: 2, height: size.height)), with: .color(.yellow))
+                                    }
+                                }
+                            }
+                            context.fill(Path(CGRect(x: size.width / 2 - 1, y: 0, width: 2, height: size.height)), with: .color(.white))
+                        }
+                        .clipShape(RoundedRectangle(cornerRadius: 5))
+                    }
+                }
+                .contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 0).onEnded { value in
+                    guard deck.duration > 0, geometry.size.width > 0 else { return }
+                    let delta = (value.location.x / geometry.size.width - 0.5) * visibleSeconds
+                    deck.seek(deck.position + delta)
+                })
+            }
+            .frame(height: 54)
+            .help("Vue détaillée autour de la lecture ; zone orange : boucle ; lignes dorées : beats estimés. Cliquer pour se déplacer.")
+            .accessibilityLabel("Forme d’onde détaillée de la platine \(label)")
+        }
+    }
+}
+
+struct WaveformView: View {
+    @ObservedObject var deck: Deck
+    let color: Color
+
+    var body: some View {
+        GeometryReader { geometry in
+            ZStack {
+                RoundedRectangle(cornerRadius: 8).fill(Color.black.opacity(0.32))
+                if deck.waveform.isEmpty {
+                    Text(deck.track == nil ? "FORME D’ONDE" : deck.waveformStatus)
+                        .font(.caption2).foregroundStyle(.secondary).lineLimit(2)
+                        .padding(.horizontal, 8)
+                } else {
+                    Canvas { context, size in
+                        let progress = deck.duration > 0 ? min(1, max(0, deck.position / deck.duration)) : 0
+                        let count = max(1, min(deck.waveform.count, Int(size.width / 3)))
+                        let step = size.width / CGFloat(count)
+                        for bar in 0..<count {
+                            let start = bar * deck.waveform.count / count
+                            let end = (bar + 1) * deck.waveform.count / count
+                            let peak = deck.waveform[start..<max(start + 1, end)].max() ?? 0
+                            let height = max(2, CGFloat(peak) * (size.height - 12))
+                            let rect = CGRect(x: CGFloat(bar) * step, y: (size.height - height) / 2,
+                                              width: max(1, step - 1), height: height)
+                            context.fill(Path(roundedRect: rect, cornerRadius: 1), with: .color(color.opacity(Double(bar) / Double(count) <= progress ? 0.95 : 0.32)))
+                        }
+                        drawLoopHighlight(context: &context, size: size, loop: deck.loopTimeRange,
+                                          start: 0, duration: deck.duration)
+                        if let track = deck.track, deck.duration > 0 {
+                            for cue in track.cues.compactMap({ $0 }) where cue >= 0 && cue <= deck.duration {
+                                let x = size.width * cue / deck.duration
+                                let marker = CGRect(x: x, y: 1, width: 2, height: 8)
+                                context.fill(Path(marker), with: .color(.yellow))
+                            }
+                        }
+                        let x = size.width * progress
+                        context.fill(Path(CGRect(x: min(max(0, x - 1), max(0, size.width - 2)), y: 0, width: 2, height: size.height)), with: .color(.white))
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+            }
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0).onEnded { value in
+                guard deck.duration > 0, geometry.size.width > 0 else { return }
+                let fraction = min(1, max(0, value.location.x / geometry.size.width))
+                deck.seek(deck.duration * fraction)
+            })
+        }
+        .frame(height: 34)
+        .help(deck.waveform.isEmpty ? deck.waveformStatus : "Cliquer pour se déplacer ; zone orange : boucle ; repères jaunes : hotcues.")
+        .accessibilityLabel("Forme d’onde du morceau")
+    }
+}
+
+struct AudioOutputsView: View {
+    @StateObject private var catalog = AudioOutputCatalog()
+    @ObservedObject var model: DJModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var mainUID = ""
+    @State private var headphoneUID = ""
+    @State private var mainLeft = 0
+    @State private var headphoneLeft = 0
+    @State private var hint: String?
+
+    private var cards: [AudioOutput] { catalog.outputs.filter { $0.channels >= 2 } }
+    private var mainOutput: AudioOutput? { cards.first { $0.uid == mainUID } }
+    private var headphoneOutput: AudioOutput? { cards.first { $0.uid == headphoneUID } }
+    private var overlapping: Bool { !mainUID.isEmpty && mainUID == headphoneUID && mainLeft == headphoneLeft }
+    private var applied: Bool {
+        guard model.headphoneEnabled, let saved = model.savedAudioRouting else { return false }
+        return saved.mainUID == mainUID && saved.mainLeft == mainLeft
+            && saved.headphoneUID == headphoneUID && saved.headphoneLeft == headphoneLeft
+    }
+
+    private func pairs(_ output: AudioOutput?) -> [Int] {
+        guard let output else { return [] }
+        return Array(stride(from: 0, to: Int(output.channels) - 1, by: 2))
+    }
+
+    private func disconnectedName(_ uid: String) -> String {
+        let saved = model.savedAudioRouting
+        if saved?.mainUID == uid, let name = saved?.mainName { return name }
+        if saved?.headphoneUID == uid, let name = saved?.headphoneName { return name }
+        return "Carte son"
+    }
+
+    /// Like VirtualDJ, a card shared by both outputs gets two different channel pairs by default.
+    private func firstPair(on uid: String, avoiding taken: Int?) -> Int {
+        pairs(cards.first { $0.uid == uid }).first { $0 != taken } ?? 0
+    }
+
+    private func row(_ title: String, uid: Binding<String>, left: Binding<Int>) -> some View {
+        let card = cards.first { $0.uid == uid.wrappedValue }
+        return GridRow {
+            Text(title).font(.headline)
+            Picker(title, selection: uid) {
+                Text("Choisir…").tag("")
+                ForEach(cards) { output in
+                    Text(output.name).tag(output.uid)
+                }
+                if !uid.wrappedValue.isEmpty && card == nil {
+                    Text("\(disconnectedName(uid.wrappedValue)) — déconnectée").tag(uid.wrappedValue)
+                }
+            }
+            .labelsHidden().frame(minWidth: 250, alignment: .leading)
+            Picker("Canaux de \(title)", selection: left) {
+                ForEach(card == nil ? [left.wrappedValue] : pairs(card), id: \.self) { pair in
+                    Text("Canaux \(pair + 1) & \(pair + 2)").tag(pair)
+                }
+            }
+            .labelsHidden().frame(width: 150, alignment: .leading).disabled(card == nil)
+        }
+    }
+
+    private var status: some View {
+        HStack(spacing: 8) {
+            if model.headphonePreparing {
+                ProgressView().controlSize(.small)
+                Text("Configuration des sorties…")
+            } else if model.headphoneEnabled {
+                Circle().fill(.green).frame(width: 9, height: 9)
+                Text(model.headphoneDescription)
+            } else {
+                Circle().fill(.orange).frame(width: 9, height: 9)
+                Text("Sortie par défaut de macOS\(catalog.outputs.first { $0.isDefault }.map { " (\($0.name))" } ?? "") · pré-écoute casque inactive")
+            }
+        }
+        .font(.callout)
+    }
+
+    private func whenPaused(_ action: () -> Void) {
+        if model.a.playing || model.b.playing {
+            hint = "Mets les deux platines en pause avant de changer les sorties."
+        } else {
+            hint = nil
+            action()
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Text("Configuration audio").font(.title2.bold())
+                Spacer()
+                Button("Terminé") { dismiss() }
+            }
+            status
+            Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 10) {
+                GridRow {
+                    Text("SORTIE")
+                    Text("CARTE SON")
+                    Text("CANAUX")
+                }
+                .font(.caption.bold()).foregroundStyle(.secondary)
+                row("Master (ampli)", uid: Binding(get: { mainUID }, set: {
+                    mainLeft = firstPair(on: $0, avoiding: $0 == headphoneUID ? headphoneLeft : nil)
+                    mainUID = $0
+                }), left: $mainLeft)
+                row("Casque", uid: Binding(get: { headphoneUID }, set: {
+                    headphoneLeft = firstPair(on: $0, avoiding: $0 == mainUID ? mainLeft : nil)
+                    headphoneUID = $0
+                }), left: $headphoneLeft)
+            }
+            .disabled(model.headphonePreparing)
+            HStack(spacing: 12) {
+                Button("Appliquer") {
+                    guard let mainOutput, let headphoneOutput else { return }
+                    whenPaused {
+                        Task { await model.applyOutputs(main: mainOutput, headphone: headphoneOutput,
+                                                        mainLeft: mainLeft, headphoneLeft: headphoneLeft) }
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(model.headphonePreparing || mainOutput == nil || headphoneOutput == nil || overlapping || applied)
+                Button("Sortie par défaut") { whenPaused { model.useDefaultOutput() } }
+                    .disabled(model.headphonePreparing || (!model.headphoneEnabled && model.savedAudioRouting == nil))
+                    .help("Oublie cette configuration : tout sort sur la sortie par défaut de macOS, sans pré-écoute.")
+                if applied { Text("Configuration active").font(.caption).foregroundStyle(.secondary) }
+            }
+            if overlapping {
+                Text("Sur une même carte son, choisis deux paires de canaux différentes.").font(.caption).foregroundStyle(.orange)
+            }
+            if let problem = hint ?? model.headphoneError ?? catalog.error {
+                Text(problem).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            }
+            Text("Master : le mix envoyé à l’ampli. Casque : les platines dont CASQUE est actif. Clique sur Appliquer, platines en pause ; la configuration est enregistrée et rétablie à chaque lancement. Teste d’abord à faible volume.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(24).frame(width: 640)
+        .onAppear {
+            if let settings = model.savedAudioRouting {
+                mainUID = settings.mainUID
+                mainLeft = settings.mainLeft
+                headphoneUID = settings.headphoneUID
+                headphoneLeft = settings.headphoneLeft
+            }
+            catalog.refresh()
+        }
+    }
+}
+
+struct MIDIView: View {
+    @ObservedObject var midi: MIDIController
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Launch Control XL · MIDI").font(.title2.bold())
+                Spacer()
+                Button("Terminé") { dismiss() }
+            }
+
+            Text(midi.status).foregroundStyle(.secondary)
+            Text("Clique sur Apprendre : pour un bouton momentané, appuie puis relâche ; pour un fader ou potentiomètre, déplace-le franchement. Pour la navigation, choisis Bascule si le bouton alterne ses valeurs à chaque appui.").font(.caption).foregroundStyle(.secondary)
+            Button("Rechercher le contrôleur") { midi.reconnect() }
+            if !midi.learningMessage.isEmpty {
+                Text(midi.learningMessage).font(.caption).foregroundStyle(brass)
+            }
+            ScrollView {
+                VStack(spacing: 6) {
+                    ForEach(midi.actions) { action in
+                        HStack {
+                            Text(action.title).frame(maxWidth: .infinity, alignment: .leading)
+                            Text(midi.mappings[action.id]?.label ?? "Non assigné")
+                                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            if action.id == "library.previous" || action.id == "library.next" {
+                                Picker("Mode", selection: Binding(
+                                    get: { midi.toggleActions.contains(action.id) },
+                                    set: { midi.setToggleMode($0, for: action.id) }
+                                )) {
+                                    Text("Momentané").tag(false)
+                                    Text("Bascule").tag(true)
+                                }
+                                .labelsHidden()
+                                .frame(width: 115)
+                            }
+                            Button(midi.learning == action.id ? "En attente…" : "Apprendre") {
+                                midi.learning = midi.learning == action.id ? nil : action.id
+                            }
+
+                            Button("Effacer") { midi.removeMapping(action.id) }.disabled(midi.mappings[action.id] == nil)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(24).frame(width: 700, height: 600)
+        .onDisappear { midi.learning = nil }
+    }
+}

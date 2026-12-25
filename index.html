@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gestion des WAV — prototype DJ</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="playlist.js"></script>
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <p class="eyebrow">PROTOTYPE LOCAL</p>
+      <h1>Organiser mes WAV</h1>
+      <p>1. Choisis un dossier. 2. Modifie les noms et l’ordre des WAV. 3. Clique sur « Renommer liste » pour appliquer les noms numérotés sur disque.</p>
+      <p><a href="/djmax.html">Découvrir et ouvrir DJMax pour macOS →</a></p>
+    </header>
+
+    <section class="folder-panel" aria-label="Sélection du dossier">
+      <button id="folder-select" class="button primary" type="button">Sélectionner un dossier</button>
+      <p id="folder-current" class="hint">Aucun dossier sélectionné.</p>
+      <p class="hint">Le sélecteur s’ouvre sur le Mac qui exécute le serveur. Seuls les WAV directement dans le dossier sont chargés, sans les sous-dossiers.</p>
+    </section>
+    <details>
+      <summary>Saisir le chemin du dossier manuellement</summary>
+      <form id="folder-form" class="folder-panel">
+        <label for="folder-path">Dossier des WAV à renommer sur disque</label>
+        <div class="folder-controls">
+          <input id="folder-path" type="text" placeholder="/Users/…/Musique/Mes WAV" required autocomplete="off">
+          <button id="folder-open" class="button primary" type="submit">Ouvrir le dossier</button>
+        </div>
+        <p class="hint">Colle le chemin du dossier depuis le Finder. Nécessite le serveur local : <code>node server.js</code>, puis <a href="http://127.0.0.1:8765/">http://127.0.0.1:8765/</a>. Ouvrir un dossier remplace la liste actuelle sans modifier les fichiers.</p>
+      </form>
+    </details>
+
+    <section class="toolbar" aria-label="Actions sur la playlist">
+      <label class="button primary">
+        Ajouter des morceaux
+        <input id="files" type="file" accept="audio/*,.wav,.aif,.aiff,.mp3,.m4a,.flac,.ogg" multiple>
+      </label>
+      <button id="rename" class="button primary" disabled>Renommer liste</button>
+      <button id="export" class="button" disabled>Créer les copies numérotées</button>
+      <button id="clear" class="button subtle" disabled>Vider la liste</button>
+    </section>
+
+    <p class="hint">Glisse les morceaux ou utilise les flèches. Modifie le nom sans extension : l’ancien numéro est remplacé par la position affichée (001, 002…). « Renommer liste » modifie les originaux après confirmation.</p>
+    <p class="hint">VirtualDJ / platines : aucune conversion audio n’est effectuée. Les caractéristiques du WAV sont affichées ; la compatibilité dépend du modèle de platine. Renomme de préférence avant l’import dans ton logiciel DJ : ses playlists et repères peuvent dépendre des chemins des fichiers.</p>
+    <p id="status" role="status" aria-live="polite"></p>
+
+    <section class="player" aria-label="Lecteur audio">
+      <div>
+        <span class="player-label">LECTURE</span>
+        <p id="now-playing">Sélectionne un morceau dans la liste.</p>
+      </div>
+      <audio id="audio" controls preload="metadata"></audio>
+    </section>
+
+    <section aria-label="Morceaux de la playlist">
+      <div class="list-heading">
+        <h2>Ordre des morceaux</h2>
+        <span id="count">0 morceau</span>
+      </div>
+      <p id="empty" class="empty">Aucun morceau pour le moment.</p>
+      <ol id="tracks"></ol>
+    </section>
+  </main>
+</body>
+</html>

@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Enregistreur audio — WAV 48 kHz</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="wav.js"></script>
+  <script defer src="recorder.js"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <p class="eyebrow">ENTRÉE AUDIO LOCALE</p>
+      <h1>Enregistreur WAV</h1>
+      <p>Enregistre tes propres sources audio ou celles que tu es autorisé à copier. Ce module indépendant capture uniquement l’entrée audio sélectionnée.</p>
+    </header>
+    <section class="recorder" aria-label="Enregistreur audio">
+      <button id="recorder-devices" class="button">Autoriser et lister les entrées audio</button>
+      <div class="recorder-fields">
+        <label>Entrée à enregistrer
+          <select id="recorder-input" disabled>
+            <option value="">Autorise d’abord l’accès audio</option>
+          </select>
+        </label>
+        <label>Entrées de la carte
+          <select id="recorder-pair">
+            <option value="0">Entrées 1 et 2</option>
+            <option value="2" selected>Entrées 3 et 4 (Apollo)</option>
+          </select>
+        </label>
+        <label>Format de la prise
+          <select id="recorder-channels">
+            <option value="2">Stéréo (2 canaux)</option>
+            <option value="1">Mono (1 canal)</option>
+          </select>
+        </label>
+        <label>Nom du fichier WAV
+          <input id="recorder-name" type="text" value="prise-001" autocomplete="off">
+        </label>
+      </div>
+      <p class="hint">Format : WAV PCM 16 bits, 48 000 Hz. En stéréo, l’entrée 3 devient le canal gauche et l’entrée 4 le canal droit. En mono, seule la première entrée de la paire est enregistrée. Les numéros correspondent aux canaux exposés par macOS ; vérifie leur correspondance dans la configuration de l’Apollo. Si le navigateur ne fournit pas quatre canaux, la capture 3–4 sera refusée. Le navigateur convertit la fréquence d’entrée si nécessaire.</p>
+      <div class="toolbar">
+        <button id="recorder-start" class="button primary" disabled>Enregistrer</button>
+        <button id="recorder-stop" class="button" disabled>Arrêter</button>
+      </div>
+      <p id="recorder-status" role="status" aria-live="polite">Aucune entrée audio ouverte.</p>
+      <label>Niveau d’entrée <meter id="recorder-level" min="0" max="1" value="0">0</meter></label>
+      <p id="recorder-duration">Durée capturée : 0,0 s</p>
+      <a id="recorder-download" class="button" hidden>Télécharger le WAV</a>
+      <p class="hint">Pas d’écoute renvoyée vers les enceintes, afin d’éviter le larsen. Utilise le monitoring de ta carte si nécessaire. Garde cette page ouverte et au premier plan pendant la prise. Les prises restent en mémoire jusqu’au téléchargement : privilégie des prises courtes et télécharge chaque fichier avant de quitter la page ou de recommencer.</p>
+    </section>
+    <p><a href="/">Retour aux playlists</a></p>
+  </main>
+</body>
+</html>
