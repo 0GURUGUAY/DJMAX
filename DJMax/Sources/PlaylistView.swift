@@ -132,6 +132,50 @@ final class PlaylistModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
             }
         }
     }
+
+    func exportPioneerUSB() {
+        let panel = NSOpenPanel()
+        panel.title = "Choisir une clé USB vide"
+        panel.prompt = "Choisir la clé"
+        panel.directoryURL = URL(fileURLWithPath: "/Volumes", isDirectory: true)
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let target = panel.url else { return }
+        do {
+            try PioneerUSBExporter.validateEmptyTarget(target)
+        } catch {
+            message = error.localizedDescription
+            return
+        }
+
+        let alert = NSAlert()
+        alert.messageText = "Créer l’export Pioneer expérimental ?"
+        alert.informativeText = "La liste sera exportée sur \(target.lastPathComponent). Utilise une clé vide dédiée et teste-la sur tes CDJ-3000 et XDJ-RX3 avant toute prestation. Les originaux ne seront pas modifiés. Ne retire pas la clé pendant l’opération."
+        alert.addButton(withTitle: "Exporter")
+        alert.addButton(withTitle: "Annuler")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        let snapshot = files
+        busy = true
+        message = "Préparation de l’export Pioneer…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = Result {
+                try PioneerUSBExporter.export(snapshot, to: target) { status in
+                    DispatchQueue.main.async { self.message = status }
+                }
+            }
+            DispatchQueue.main.async {
+                self.busy = false
+                switch result {
+                case .success:
+                    self.message = "Export terminé et vérifié. Éjecte la clé depuis macOS avant de la retirer."
+                case .failure(let error):
+                    self.message = "Export interrompu : \(error.localizedDescription)"
+                }
+            }
+        }
+    }
 }
 
 struct PlaylistView: View {
@@ -146,6 +190,7 @@ struct PlaylistView: View {
                 Button("Renommer la liste") { model.rename() }
                     .disabled(model.files.isEmpty || !model.files.allSatisfy(\.canRename))
                 Button("Créer les copies") { model.copy() }.disabled(model.files.isEmpty)
+                Button("Exporter USB Pioneer") { model.exportPioneerUSB() }.disabled(model.files.isEmpty)
                 Button("Vider") { model.stop(); model.files.removeAll() }.disabled(model.files.isEmpty)
                 Button("Arrêter la lecture") { model.stop() }.disabled(model.playing == nil)
                 Spacer()
@@ -153,8 +198,19 @@ struct PlaylistView: View {
             }
             .disabled(model.busy)
             Text(model.folder?.path ?? "Aucun dossier sélectionné.").font(.caption).textSelection(.enabled)
-            Text(model.message).font(.caption)
-            Text("Les originaux sont renommés après confirmation. Aucune conversion audio n’est effectuée.")
+            HStack(alignment: .firstTextBaseline) {
+                Text(model.message)
+                    .font(.caption)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if model.message.hasPrefix("Export interrompu :") {
+                    Button("Copier l’erreur") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(model.message, forType: .string)
+                    }
+                }
+            }
+            Text("Export Pioneer expérimental : clé vide requise, cratedrop installé. Teste la clé avant usage. Les fichiers source restent inchangés.")
                 .font(.caption).foregroundStyle(.secondary)
             List {
                 ForEach(Array(model.files.indices), id: \.self) { index in

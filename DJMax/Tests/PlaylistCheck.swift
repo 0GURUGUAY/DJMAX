@@ -73,6 +73,24 @@ struct PlaylistCheck {
             _ = try PlaylistFiles.copy(files, to: destination)
             fatalError("existing copies must not be overwritten")
         } catch {}
+
+        let m3u = try PioneerUSBExporter.playlistData(trackNames: ["001 - Fin.wav", "002 - Intro.wav"])
+        require(String(decoding: m3u, as: UTF8.self) ==
+                "#EXTM3U\n001 - Fin.wav\n002 - Intro.wav\n", "USB playlist preserves visible order")
+        do {
+            _ = try PioneerUSBExporter.playlistData(trackNames: ["../outside.wav"])
+            fatalError("playlist paths must stay relative to the export")
+        } catch {}
+
+        let config = PioneerUSBExporter.configurationContents(
+            staging: URL(fileURLWithPath: "/tmp/staging folder"),
+            image: URL(fileURLWithPath: "/tmp/image")
+        )
+        require(config.contains("staging-dir = \"/tmp/staging folder\"") &&
+                config.contains("playlists-by-date = false") &&
+                config.contains("playlists-from-folders = false"),
+                "cratedrop config contains paths and boolean settings")
+
         print("Playlist native : tests réussis.")
     }
 }
