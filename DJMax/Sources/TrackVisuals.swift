@@ -12,6 +12,16 @@ struct AudioAnalysis {
 }
 
 enum TrackVisuals {
+    static func duration(url: URL) async throws -> Double {
+        let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+        let time = try await asset.load(.duration)
+        let seconds = time.seconds
+        guard time.isNumeric, seconds.isFinite, seconds >= 0, seconds < Double(Int.max) else {
+            throw NSError(domain: "DJMax", code: 4, userInfo: [NSLocalizedDescriptionKey: "Durée audio indisponible."])
+        }
+        return seconds
+    }
+
     static func waveform(url: URL, binCount: Int? = nil) throws -> [Float] {
         try analyze(url: url, binCount: binCount).waveform
     }

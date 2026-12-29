@@ -6,6 +6,7 @@
     <key>CFBundleIdentifier</key><string>local.djmax.player</string>
     <key>CFBundleName</key><string>DJMax</string>
     <key>CFBundleDisplayName</key><string>DJMax</string>
+    <key>CFBundleIconFile</key><string>DJMax</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>0.10.0</string>
     <key>CFBundleVersion</key><string>13</string>

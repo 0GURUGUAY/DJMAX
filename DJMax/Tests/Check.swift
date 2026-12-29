@@ -1,11 +1,19 @@
 import AVFoundation
 import AppKit
+import Combine
 import Foundation
 
 @main
 struct Check {
     static func require(_ value: @autoclosure () -> Bool, _ message: String) {
         if !value() { fatalError(message) }
+    }
+
+    @MainActor static func waitForRefresh(_ deck: Deck, after position: Double, mode: RunLoop.Mode) {
+        let deadline = Date().addingTimeInterval(0.35)
+        while deck.position <= position && Date() < deadline {
+            _ = RunLoop.main.run(mode: mode, before: deadline)
+        }
     }
 
     @MainActor static func main() async throws {
@@ -123,6 +131,12 @@ struct Check {
         require(peaks.count == 100, "waveform size")
         require(peaks[0] == 0 && peaks[24] == 0, "waveform silence")
         require(peaks[50] > 0.9 && peaks[99] > 0.9, "waveform signal")
+        let duration = try await TrackVisuals.duration(url: url)
+        require(abs(duration - 1) < 0.001, "library duration from audio metadata")
+        do {
+            _ = try await TrackVisuals.duration(url: url.appendingPathExtension("missing"))
+            fatalError("missing audio duration must report an error")
+        } catch {}
         let noArtwork = try await TrackVisuals.artwork(url: url)
         require(noArtwork == nil, "missing artwork")
         for path in CommandLine.arguments.dropFirst() {
@@ -242,6 +256,8 @@ struct Check {
                 try aacFile.write(from: buffer)
             }
         }
+        let aacDuration = try await TrackVisuals.duration(url: aacURL)
+        require(abs(aacDuration - 12) < 0.1, "library duration for compressed audio")
         do {
             let highFormat = AVAudioFormat(standardFormatWithSampleRate: 96000, channels: 2)!
             let file = try AVAudioFile(forWriting: highRateURL, settings: highFormat.settings)
@@ -576,6 +592,78 @@ struct Check {
         require(sortModel.selectedTrackID == alpha.id, "navigation follows sorted results")
         sortModel.libraryQuery = "bet"
         require(sortModel.visibleTracks.map(\.id) == [beta.id], "search filters sorted results")
+
+        let timerSuite = "DJMax.timer-tests.\(UUID().uuidString)"
+        let timerDefaults = UserDefaults(suiteName: timerSuite)!
+        defer { timerDefaults.removePersistentDomain(forName: timerSuite) }
+        _ = NSApplication.shared
+        let timerModel = DJModel(defaults: timerDefaults)
+        try timerModel.engine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: 4096)
+        timerModel.a.load(Track(url: beatURL))
+        timerModel.a.toggle()
+        require(timerModel.a.playing, "timer test playback")
+        let timerBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096)!
+        for mode in [RunLoop.Mode.default, RunLoop.Mode.eventTracking] {
+            let previousPosition = timerModel.a.position
+            timerModel.crossfader = mode == .default ? 0.25 : 0.75
+            timerModel.a.volume = mode == .default ? 0.6 : 0.8
+            for _ in 0..<4 {
+                let result = try timerModel.engine.renderOffline(4096, to: timerBuffer)
+                require(result == .success, "timer test render")
+            }
+            waitForRefresh(timerModel.a, after: previousPosition, mode: mode)
+            require(timerModel.a.position > previousPosition, "playback refreshes in \(mode.rawValue) after adjusting faders")
+        }
+        timerModel.a.toggle()
+        timerModel.engine.stop()
+
+        let autoSuite = "DJMax.auto-load.\(UUID().uuidString)"
+        let autoDefaults = UserDefaults(suiteName: autoSuite)!
+        defer { autoDefaults.removePersistentDomain(forName: autoSuite) }
+        let autoModel = DJModel(defaults: autoDefaults)
+        try autoModel.engine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: 4096)
+        let autoA = Track(url: beatURL)
+        let autoB = Track(url: syncURL)
+        autoModel.tracks = [autoA, autoB]
+        autoModel.loadAutomatically(autoA)
+        require(autoModel.a.track?.id == autoA.id && !autoModel.a.playing && autoModel.b.track == nil,
+                "automatic load selects A when both decks are paused")
+        autoModel.a.toggle()
+        autoModel.a.toggle()
+        require(!autoModel.a.playing, "immediate pause is safe before the first audio render")
+        autoModel.a.toggle()
+        autoModel.selectedTrackID = autoB.id
+        let autoMIDI = MIDIController(model: autoModel, defaults: autoDefaults, connect: false)
+        let autoKey = MIDIKey(status: 0xB0, number: 42)
+        autoMIDI.mappings = ["library.loadAuto": autoKey]
+        autoMIDI.handle(autoKey, value: 127)
+        require(autoModel.a.playing && autoModel.b.track?.id == autoB.id && !autoModel.b.playing,
+                "automatic MIDI load selects paused B without interrupting A")
+        autoMIDI.handle(autoKey, value: 0)
+        autoModel.b.toggle()
+        let autoBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096)!
+        let autoRender = try autoModel.engine.renderOffline(4096, to: autoBuffer)
+        require(autoRender == .success, "automatic load test render")
+        autoModel.loadAutomatically(autoB)
+        require(autoModel.a.track?.id == autoA.id && autoModel.b.track?.id == autoB.id &&
+                autoModel.a.playing && autoModel.b.playing && autoModel.message.contains("deux platines jouent"),
+                "automatic load refuses to interrupt two playing decks")
+        autoModel.a.toggle()
+        autoModel.loadAutomatically(autoB)
+        require(autoModel.a.track?.id == autoB.id && !autoModel.a.playing && autoModel.b.playing,
+                "automatic load selects paused A without interrupting B")
+        var modelChanges = 0
+        var mixerChanges = 0
+        let modelObserver = autoModel.objectWillChange.sink { modelChanges += 1 }
+        let mixerObserver = autoModel.mixerControls.objectWillChange.sink { mixerChanges += 1 }
+        autoModel.crossfader = 0.25
+        autoModel.headphoneVolume = 0.6
+        require(modelChanges == 0 && mixerChanges == 2, "mixer controls do not invalidate the library")
+        require(abs(autoModel.a.mainGain - cos(.pi / 8) * autoModel.a.volume) < 0.0001 &&
+                autoModel.headphoneVolume == 0.6, "isolated mixer controls still update audio values")
+        withExtendedLifetime((modelObserver, mixerObserver)) {}
+        autoModel.b.toggle()
+        autoModel.engine.stop()
 
         let playedSuite = "DJMax.played-tests.\(UUID().uuidString)"
         let playedDefaults = UserDefaults(suiteName: playedSuite)!

@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="background" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#343331"/>
+      <stop offset="0.5" stop-color="#1b1b1c"/>
+      <stop offset="1" stop-color="#101012"/>
+    </linearGradient>
+    <linearGradient id="panel" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#383839"/>
+      <stop offset="1" stop-color="#202022"/>
+    </linearGradient>
+    <radialGradient id="record">
+      <stop stop-color="#393b3e"/>
+      <stop offset="0.28" stop-color="#232427"/>
+      <stop offset="0.8" stop-color="#111214"/>
+      <stop offset="1" stop-color="#313235"/>
+    </radialGradient>
+  </defs>
+  <rect x="64" y="64" width="896" height="896" rx="200" fill="url(#background)"/>
+  <rect x="70" y="70" width="884" height="884" rx="194" fill="none" stroke="#ffffff" stroke-opacity=".14" stroke-width="8"/>
+  <rect x="126" y="245" width="772" height="507" rx="55" fill="#090a0b" opacity=".5"/>
+  <rect x="126" y="231" width="772" height="507" rx="55" fill="url(#panel)" stroke="#62605b" stroke-width="5"/>
+  <rect x="158" y="264" width="708" height="71" rx="16" fill="#101315"/>
+  <path d="M182 299h32l8-10 10 20 9-30 11 40 10-30 10 20 10-10h52l8-7 9 14 8-24 10 34 9-22 8 10 8-5h67" fill="none" stroke="#4de8e5" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M518 299h36l9-8 9 16 10-27 10 38 11-27 9 17 10-9h41l9-8 8 15 10-25 10 34 10-24 9 15 8-7h53" fill="none" stroke="#ff6e64" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="326" cy="480" r="143" fill="#0c0d0e" stroke="#65625c" stroke-width="6"/>
+  <circle cx="326" cy="480" r="130" fill="url(#record)" stroke="#4de8e5" stroke-opacity=".85" stroke-width="5"/>
+  <circle cx="326" cy="480" r="101" fill="none" stroke="#777" stroke-opacity=".3" stroke-width="3"/>
+  <circle cx="326" cy="480" r="79" fill="none" stroke="#777" stroke-opacity=".25" stroke-width="3"/>
+  <circle cx="326" cy="480" r="50" fill="#4de8e5"/>
+  <circle cx="326" cy="480" r="12" fill="#161819"/>
+  <circle cx="698" cy="480" r="143" fill="#0c0d0e" stroke="#65625c" stroke-width="6"/>
+  <circle cx="698" cy="480" r="130" fill="url(#record)" stroke="#ff6e64" stroke-opacity=".85" stroke-width="5"/>
+  <circle cx="698" cy="480" r="101" fill="none" stroke="#777" stroke-opacity=".3" stroke-width="3"/>
+  <circle cx="698" cy="480" r="79" fill="none" stroke="#777" stroke-opacity=".25" stroke-width="3"/>
+  <circle cx="698" cy="480" r="50" fill="#ff6e64"/>
+  <circle cx="698" cy="480" r="12" fill="#161819"/>
+  <rect x="478" y="366" width="68" height="239" rx="18" fill="#17181a"/>
+  <circle cx="512" cy="405" r="12" fill="#d9ae61"/>
+  <circle cx="512" cy="449" r="12" fill="#d9ae61"/>
+  <path d="M512 487v86" stroke="#77736d" stroke-width="7" stroke-linecap="round"/>
+  <rect x="492" y="518" width="40" height="21" rx="6" fill="#dedbd3"/>
+  <rect x="410" y="650" width="204" height="14" rx="7" fill="#111214"/>
+  <rect x="493" y="638" width="38" height="38" rx="8" fill="#d9ae61"/>
+  <text x="512" y="822" fill="#efebe3" font-family="Helvetica Neue, Helvetica, sans-serif" font-weight="800" font-size="82" letter-spacing="9" text-anchor="middle">DJMAX</text>
+</svg>

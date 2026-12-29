@@ -38,6 +38,7 @@ final class MIDIController: ObservableObject {
             MIDIAction(id: "headphone.volume", title: "Casque · Volume", continuous: true),
             MIDIAction(id: "library.previous", title: "Bibliothèque · Morceau précédent", continuous: false),
             MIDIAction(id: "library.next", title: "Bibliothèque · Morceau suivant", continuous: false),
+            MIDIAction(id: "library.loadAuto", title: "Bibliothèque · Charger sur la platine en pause", continuous: false),
             MIDIAction(id: "library.loadA", title: "Bibliothèque · Charger sur A", continuous: false),
             MIDIAction(id: "library.loadB", title: "Bibliothèque · Charger sur B", continuous: false)
         ]
@@ -187,6 +188,7 @@ final class MIDIController: ObservableObject {
         switch action.id {
         case "library.previous": model.moveSelection(-1); return
         case "library.next": model.moveSelection(1); return
+        case "library.loadAuto": model.loadSelectedAutomatically(); return
         case "library.loadA": model.loadSelected(on: model.a); return
         case "library.loadB": model.loadSelected(on: model.b); return
         default: break

@@ -5,11 +5,92 @@ private let cyan = Color(red: 0.30, green: 0.91, blue: 0.90)
 private let coral = Color(red: 1, green: 0.43, blue: 0.39)
 private let card = Color(red: 0.13, green: 0.13, blue: 0.13)
 private let brass = Color(red: 0.91, green: 0.68, blue: 0.38)
+private let wood = LinearGradient(colors: [
+    Color(red: 0.34, green: 0.17, blue: 0.10),
+    Color(red: 0.19, green: 0.09, blue: 0.06),
+    Color(red: 0.30, green: 0.14, blue: 0.08)
+], startPoint: .leading, endPoint: .trailing)
 private let plinth = LinearGradient(colors: [
-    Color(red: 0.27, green: 0.26, blue: 0.24),
-    Color(red: 0.15, green: 0.15, blue: 0.15),
-    Color(red: 0.10, green: 0.10, blue: 0.10)
+    Color(red: 0.35, green: 0.32, blue: 0.27),
+    Color(red: 0.20, green: 0.19, blue: 0.17),
+    Color(red: 0.12, green: 0.11, blue: 0.10)
 ], startPoint: .topLeading, endPoint: .bottomTrailing)
+
+private func formatTime(_ seconds: Double) -> String {
+    guard seconds.isFinite, seconds >= 0, seconds < Double(Int.max) else { return "--:--" }
+    let value = Int(seconds)
+    return String(format: "%02d:%02d", value / 60, value % 60)
+}
+
+private struct SectionSelectionKey: FocusedValueKey {
+    typealias Value = Binding<String>
+}
+
+private extension FocusedValues {
+    var sectionSelection: Binding<String>? {
+        get { self[SectionSelectionKey.self] }
+        set { self[SectionSelectionKey.self] = newValue }
+    }
+}
+
+private struct SectionCommands: Commands {
+    @FocusedValue(\.sectionSelection) private var section
+
+    var body: some Commands {
+        CommandMenu("Sections") {
+            ForEach(["DJ", "Liste", "Enregistreur", "Configuration"], id: \.self) { name in
+                Button {
+                    section?.wrappedValue = name
+                } label: {
+                    if section?.wrappedValue == name {
+                        Label(name, systemImage: "checkmark")
+                    } else {
+                        Text(name)
+                    }
+                }
+                .disabled(section == nil)
+            }
+        }
+    }
+}
+
+private struct StartFullScreen: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView { FullScreenView() }
+    func updateNSView(_ view: NSView, context: Context) {}
+
+    private final class FullScreenView: NSView {
+        private var observer: NSObjectProtocol?
+        private var started = false
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let observer { NotificationCenter.default.removeObserver(observer) }
+            observer = nil
+            guard let window, !started else { return }
+            observer = NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification,
+                                                               object: window, queue: .main) { [weak self, weak window] _ in
+                guard let self, let window else { return }
+                self.enterFullScreen(window)
+            }
+            DispatchQueue.main.async { [weak self, weak window] in
+                guard let self, let window, window.isVisible else { return }
+                self.enterFullScreen(window)
+            }
+        }
+
+        private func enterFullScreen(_ window: NSWindow) {
+            guard !started, self.window === window else { return }
+            started = true
+            if let observer { NotificationCenter.default.removeObserver(observer) }
+            observer = nil
+            if !window.styleMask.contains(.fullScreen) { window.toggleFullScreen(nil) }
+        }
+
+        deinit {
+            if let observer { NotificationCenter.default.removeObserver(observer) }
+        }
+    }
+}
 
 @main
 struct DJMaxApp: App {
@@ -27,8 +108,10 @@ struct DJMaxApp: App {
             ContentView(model: model, midi: midi)
                 .preferredColorScheme(.dark)
                 .frame(minWidth: 1050, minHeight: 820)
+                .background(StartFullScreen())
         }
         .windowStyle(.titleBar)
+        .commands { SectionCommands() }
     }
 }
 
@@ -41,16 +124,6 @@ struct ContentView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Picker("Section", selection: $section) {
-                Text("DJ").tag("DJ")
-                Text("Liste").tag("Liste")
-                Text("Enregistreur").tag("Enregistreur")
-                Text("Configuration").tag("Configuration")
-            }
-            .pickerStyle(.segmented)
-            .frame(width: 560)
-            .padding(.top, 12)
-
             ZStack {
                 dj
                     .opacity(section == "DJ" ? 1 : 0)
@@ -69,6 +142,7 @@ struct ContentView: View {
                 }
             }
         }
+        .focusedSceneValue(\.sectionSelection, $section)
         .background(Color(red: 0.055, green: 0.048, blue: 0.043))
         .sheet(isPresented: $showMIDI) { MIDIView(midi: midi) }
         .sheet(isPresented: $showAudio) { AudioOutputsView(model: model) }
@@ -115,37 +189,12 @@ struct ContentView: View {
             .background(card, in: RoundedRectangle(cornerRadius: 12))
             HStack(alignment: .top, spacing: 14) {
                 DeckView(label: "A", color: cyan, deck: model.a, other: model.b, model: model) { showAudio = true }
-                mixer
+                MixerView(model: model, controls: model.mixerControls) { showAudio = true }
                 DeckView(label: "B", color: coral, deck: model.b, other: model.a, model: model) { showAudio = true }
             }
             library
         }
         .padding(16)
-    }
-
-    private var mixer: some View {
-        VStack(spacing: 13) {
-            Text("DJMAX · MIXER").font(.caption.bold()).tracking(2).foregroundStyle(brass)
-            Image(systemName: "waveform.path").font(.system(size: 25)).foregroundStyle(.white.opacity(0.7))
-            Spacer()
-            Text("CASQUE").font(.system(size: 11, weight: .bold)).foregroundStyle(.secondary)
-            Slider(value: $model.headphoneVolume, in: 0...1)
-                .disabled(!model.headphoneEnabled || model.headphoneError != nil)
-                .help("Volume de pré-écoute au casque.")
-            if !model.headphoneEnabled || model.headphoneError != nil {
-                Button("Configurer l’audio") { showAudio = true }.font(.caption)
-            }
-            Text("CROSSFADER").font(.system(size: 11, weight: .bold)).tracking(1).foregroundStyle(.secondary)
-            HStack {
-                Text("A").foregroundStyle(cyan)
-                Slider(value: $model.crossfader, in: 0...1).tint(.white)
-                Text("B").foregroundStyle(coral)
-            }.font(.caption.bold())
-            Text("Puissance constante").font(.system(size: 11)).foregroundStyle(.secondary)
-        }
-        .padding(14).frame(width: 175, height: 380)
-        .background(plinth, in: RoundedRectangle(cornerRadius: 16))
-        .overlay(RoundedRectangle(cornerRadius: 16).stroke(.white.opacity(0.12), lineWidth: 1))
     }
 
     private var library: some View {
@@ -169,9 +218,10 @@ struct ContentView: View {
             }
             HStack {
                 Text("TITRE").frame(maxWidth: .infinity, alignment: .leading)
+                Text("DURÉE").frame(width: 65)
                 Text("BPM").frame(width: 70)
                 Text("CALCUL").frame(width: 75)
-                Text("CHARGER").frame(width: 120)
+                Text("CHARGER").frame(width: 165)
             }.font(.system(size: 10, weight: .bold)).tracking(1).foregroundStyle(.secondary)
             Divider()
             ScrollViewReader { proxy in
@@ -192,18 +242,59 @@ struct ContentView: View {
     }
 }
 
+struct MixerView: View {
+    @ObservedObject var model: DJModel
+    @ObservedObject var controls: MixerControls
+    let configureAudio: () -> Void
+
+    var body: some View {
+        VStack(spacing: 13) {
+            Text("DJMAX · MIXER").font(.caption.bold()).tracking(2).foregroundStyle(brass)
+            Image(systemName: "waveform.path").font(.system(size: 25)).foregroundStyle(.white.opacity(0.7))
+            Spacer()
+            Text("CASQUE").font(.system(size: 11, weight: .bold)).foregroundStyle(.secondary)
+            Slider(value: $controls.headphoneVolume, in: 0...1)
+                .disabled(!model.headphoneEnabled || model.headphoneError != nil)
+                .help("Volume de pré-écoute au casque.")
+            if !model.headphoneEnabled || model.headphoneError != nil {
+                Button("Configurer l’audio", action: configureAudio).font(.caption)
+            }
+            Text("CROSSFADER").font(.system(size: 11, weight: .bold)).tracking(1).foregroundStyle(.secondary)
+            HStack {
+                Text("A").foregroundStyle(cyan)
+                Slider(value: $controls.crossfader, in: 0...1).tint(.white)
+                Text("B").foregroundStyle(coral)
+            }.font(.caption.bold())
+            Text("Puissance constante").font(.system(size: 11)).foregroundStyle(.secondary)
+        }
+        .padding(14).frame(width: 175, height: 380)
+        .background(plinth, in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(brass.opacity(0.35), lineWidth: 1))
+        .shadow(color: .black.opacity(0.5), radius: 5, y: 4)
+    }
+}
+
 struct TrackRow: View {
+    private enum DurationState {
+        case loading
+        case available(Double)
+        case unavailable(String)
+    }
+
     let track: Track
     @ObservedObject var model: DJModel
     @State private var bpmText = ""
     @State private var bpmEdited = false
     @State private var confirmingRemoval = false
+    @State private var duration: DurationState = .loading
 
     var body: some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 5) {
-                    Text(track.name).lineLimit(1)
+                    Text(track.name)
+                        .font(.system(size: 17, weight: .semibold))
+                        .lineLimit(1)
                     if model.playedTrackIDs.contains(track.id) {
                         Label("JOUÉ", systemImage: "checkmark.circle.fill")
                             .font(.system(size: 9, weight: .bold))
@@ -223,6 +314,19 @@ struct TrackRow: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
             .onTapGesture { model.selectedTrackID = track.id }
+            Group {
+                switch duration {
+                case .loading:
+                    Text("…").help("Lecture de la durée du morceau.")
+                case .available(let seconds):
+                    Text(formatTime(seconds))
+                case .unavailable(let error):
+                    Text("—").help("Durée indisponible : \(error)")
+                }
+            }
+            .font(.system(.body, design: .monospaced))
+            .foregroundStyle(.secondary)
+            .frame(width: 65)
             TextField("—", text: Binding(
                 get: { bpmText },
                 set: { value in
@@ -251,6 +355,8 @@ struct TrackRow: View {
             }
             .disabled(model.calculatingBPM.contains(track.id))
             .help("Estimer le BPM à partir du fichier et remplacer la valeur actuelle.")
+            Button("AUTO") { model.selectedTrackID = track.id; model.loadAutomatically(track) }
+                .help("Charger sur la platine en pause ; A si les deux sont en pause.")
             Button("A") { model.selectedTrackID = track.id; model.a.load(track) }.tint(cyan)
             Button("B") { model.selectedTrackID = track.id; model.b.load(track) }.tint(coral)
             Button { confirmingRemoval = true } label: { Image(systemName: "minus.circle") }
@@ -259,6 +365,17 @@ struct TrackRow: View {
         .padding(.vertical, 4)
         .background(model.selectedTrackID == track.id ? cyan.opacity(0.15) : Color.clear, in: RoundedRectangle(cornerRadius: 5))
         .onAppear { bpmText = track.bpm.map { String(format: "%.1f", $0) } ?? "" }
+        .task(id: track.url) {
+            duration = .loading
+            do {
+                let seconds = try await TrackVisuals.duration(url: track.url)
+                guard !Task.isCancelled else { return }
+                duration = .available(seconds)
+            } catch {
+                guard !Task.isCancelled else { return }
+                duration = .unavailable(error.localizedDescription)
+            }
+        }
         .onChange(of: track.bpm) { value in
             if !bpmEdited { bpmText = value.map { String(format: "%.1f", $0) } ?? "" }
         }
@@ -293,18 +410,23 @@ struct DeckView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("DECK \(label)").font(.caption.bold()).tracking(2).foregroundStyle(color)
-                Spacer()
-                Text(deck.track?.bpm.map { String(format: "%.1f BPM", $0 * deck.rate) } ?? "BPM —")
-                    .font(.system(.headline, design: .monospaced)).foregroundStyle(color)
-            }
-            Text(deck.track?.name ?? "Choisis un morceau").font(.headline).lineLimit(1)
+            Text(deck.track?.bpm.map { String(format: "%.1f BPM", $0 * deck.rate) } ?? "BPM —")
+                .font(.system(size: 24, weight: .bold, design: .monospaced))
+                .foregroundStyle(color)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+            Text(deck.track?.name ?? "Choisis un morceau")
+                .font(.system(size: 23, weight: .bold))
+                .lineLimit(1)
+                .help(deck.track?.name ?? "Choisis un morceau")
             HStack(spacing: 15) {
                 VinylPlatter(deck: deck, color: color)
                 VStack(alignment: .leading, spacing: 8) {
-                    Text(time(deck.position)).font(.system(.title2, design: .monospaced).bold())
-                    Text("SUR \(time(deck.duration))").font(.caption).foregroundStyle(.secondary)
+                    Text("TEMPS RESTANT").font(.system(size: 10, weight: .bold)).tracking(1).foregroundStyle(.secondary)
+                    Text(deck.track == nil ? "--:--" : formatTime(ceil(max(0, deck.duration - deck.position) / deck.rate)))
+                        .font(.system(size: 29, weight: .bold, design: .monospaced))
+                        .foregroundStyle(brass)
+                        .help("Temps jusqu’à la fin du morceau au tempo actuel, hors répétitions de boucle.")
+                    Text("\(formatTime(deck.position)) / \(formatTime(deck.duration))").font(.caption.monospaced()).foregroundStyle(.secondary)
                     HStack {
                         Button(deck.playing ? "PAUSE" : "LECTURE") { deck.toggle() }
                             .buttonStyle(.borderedProminent).tint(color).foregroundStyle(.black)
@@ -364,9 +486,14 @@ struct DeckView: View {
             }
             if let error = deck.error { Text(error).font(.caption).foregroundStyle(.orange).lineLimit(2) }
         }
-        .padding(14).frame(maxWidth: .infinity, minHeight: 380, alignment: .topLeading)
-        .background(plinth, in: RoundedRectangle(cornerRadius: 16))
-        .overlay(RoundedRectangle(cornerRadius: 16).stroke(.white.opacity(0.14), lineWidth: 1))
+        .padding(14)
+        .frame(maxWidth: .infinity, minHeight: 380, alignment: .topLeading)
+        .background(plinth, in: RoundedRectangle(cornerRadius: 5))
+        .padding(.horizontal, 7)
+        .padding(.vertical, 5)
+        .background(wood, in: RoundedRectangle(cornerRadius: 9))
+        .overlay(RoundedRectangle(cornerRadius: 9).stroke(brass.opacity(0.35), lineWidth: 1))
+        .shadow(color: .black.opacity(0.5), radius: 6, y: 4)
     }
 
     private func control(_ title: String, value: Binding<Double>, range: ClosedRange<Double>, text: String) -> some View {
@@ -376,10 +503,6 @@ struct DeckView: View {
         }
     }
 
-    private func time(_ seconds: Double) -> String {
-        let value = max(0, Int(seconds.isFinite ? seconds : 0))
-        return String(format: "%02d:%02d", value / 60, value % 60)
-    }
 }
 
 struct VinylPlatter: View {
@@ -389,32 +512,48 @@ struct VinylPlatter: View {
     var body: some View {
         ZStack {
             Circle()
-                .fill(LinearGradient(colors: [.white.opacity(0.65), .gray, .black], startPoint: .topLeading, endPoint: .bottomTrailing))
-                .frame(width: 164, height: 164)
-            Circle().fill(Color(white: 0.06)).frame(width: 154, height: 154)
-            ForEach(0..<8, id: \.self) { ring in
-                Circle().stroke(Color.white.opacity(ring.isMultiple(of: 2) ? 0.10 : 0.045), lineWidth: 1)
-                    .frame(width: CGFloat(148 - ring * 9), height: CGFloat(148 - ring * 9))
-            }
+                .fill(Color.black.opacity(0.75))
+                .frame(width: 168, height: 168)
+                .shadow(color: .black.opacity(0.8), radius: 4, y: 3)
             Group {
-                if let artwork = deck.artwork {
-                    Image(nsImage: artwork).resizable().scaledToFill()
-                } else {
-                    ZStack {
-                        Circle().fill(Color(red: 0.80, green: 0.75, blue: 0.63))
-                        VStack(spacing: 2) {
-                            Text("DJMAX").font(.system(size: 9, weight: .black)).foregroundStyle(.black)
-                            Text("33⅓ RPM").font(.system(size: 7, weight: .bold)).foregroundStyle(.black.opacity(0.7))
+                ZStack {
+                    Circle()
+                        .fill(LinearGradient(colors: [Color(white: 0.75), Color(white: 0.28), Color(white: 0.62)],
+                                             startPoint: .topLeading, endPoint: .bottomTrailing))
+                        .frame(width: 164, height: 164)
+                    Circle().strokeBorder(.black.opacity(0.6), style: StrokeStyle(lineWidth: 4, dash: [1, 3]))
+                        .frame(width: 160, height: 160)
+                    Circle()
+                        .fill(AngularGradient(colors: [Color(white: 0.04), Color(white: 0.17), Color(white: 0.04),
+                                                       Color(white: 0.13), Color(white: 0.04)], center: .center))
+                        .frame(width: 148, height: 148)
+                    ForEach(0..<14, id: \.self) { ring in
+                        Circle().stroke(Color.white.opacity(ring.isMultiple(of: 2) ? 0.10 : 0.045), lineWidth: 0.7)
+                            .frame(width: CGFloat(142 - ring * 5), height: CGFloat(142 - ring * 5))
+                    }
+                    Group {
+                        if let artwork = deck.artwork {
+                            Image(nsImage: artwork).resizable().scaledToFill()
+                        } else {
+                            ZStack {
+                                Circle().fill(Color(red: 0.80, green: 0.73, blue: 0.57))
+                                Circle().stroke(brass.opacity(0.8), lineWidth: 2).padding(4)
+                                VStack(spacing: 2) {
+                                    Text("DJMAX").font(.system(size: 9, weight: .black)).foregroundStyle(.black)
+                                    Text("MICROGROOVE").font(.system(size: 5, weight: .bold)).foregroundStyle(.black.opacity(0.7))
+                                    Text("33⅓ RPM").font(.system(size: 7, weight: .bold)).foregroundStyle(.black.opacity(0.7))
+                                }
+                            }
                         }
                     }
+                    .frame(width: 61, height: 61).clipShape(Circle())
+                    Circle().stroke(color.opacity(0.8), lineWidth: 1.5).frame(width: 62, height: 62)
                 }
             }
-            .frame(width: 61, height: 61).clipShape(Circle())
             .rotationEffect(.degrees(deck.position * 200))
             .animation(.linear(duration: 0.1), value: deck.position)
             .help(deck.artworkStatus.isEmpty ? "Pochette du morceau" : deck.artworkStatus)
-            Circle().stroke(color.opacity(0.8), lineWidth: 2).frame(width: 62, height: 62)
-            Circle().fill(Color(white: 0.7)).frame(width: 8, height: 8)
+            Circle().fill(Color(white: 0.8)).frame(width: 8, height: 8)
             Circle().fill(.black).frame(width: 3, height: 3)
             Canvas { context, _ in
                 var arm = Path()
@@ -447,6 +586,39 @@ private func drawLoopHighlight(context: inout GraphicsContext, size: CGSize, loo
     context.stroke(Path(rect.insetBy(dx: 0.5, dy: 0.5)), with: .color(.orange.opacity(0.95)), lineWidth: 1)
 }
 
+private struct WaveformDrawing: View, Equatable {
+    let revision: UUID
+    let position: Double
+    let duration: Double
+    let track: Track?
+    let loop: Range<Double>?
+    let visibleSeconds: Double?
+    let color: Color
+    let draw: (inout GraphicsContext, CGSize) -> Void
+
+    init(deck: Deck, color: Color, visibleSeconds: Double? = nil,
+         draw: @escaping (inout GraphicsContext, CGSize) -> Void) {
+        revision = deck.waveformRevision
+        position = deck.position
+        duration = deck.duration
+        track = deck.track
+        loop = deck.loopTimeRange
+        self.visibleSeconds = visibleSeconds
+        self.color = color
+        self.draw = draw
+    }
+
+    static func == (left: Self, right: Self) -> Bool {
+        left.revision == right.revision && left.position == right.position &&
+        left.duration == right.duration && left.track == right.track && left.loop == right.loop &&
+        left.visibleSeconds == right.visibleSeconds && left.color == right.color
+    }
+
+    var body: some View {
+        Canvas { context, size in draw(&context, size) }
+    }
+}
+
 struct DetailedWaveformView: View {
     @ObservedObject var deck: Deck
     let label: String
@@ -472,7 +644,7 @@ struct DetailedWaveformView: View {
                         Text(deck.track == nil ? "CHARGE UN MORCEAU" : deck.waveformStatus)
                             .font(.caption).foregroundStyle(.secondary).lineLimit(2)
                     } else {
-                        Canvas { context, size in
+                        WaveformDrawing(deck: deck, color: color, visibleSeconds: visibleSeconds) { context, size in
                             let start = deck.position - visibleSeconds / 2
                             if let track = deck.track, let bpm = track.bpm, let offset = track.beatOffset,
                                bpm.isFinite, offset.isFinite, (40...240).contains(bpm) {
@@ -513,6 +685,7 @@ struct DetailedWaveformView: View {
                             }
                             context.fill(Path(CGRect(x: size.width / 2 - 1, y: 0, width: 2, height: size.height)), with: .color(.white))
                         }
+                        .equatable()
                         .clipShape(RoundedRectangle(cornerRadius: 5))
                     }
                 }
@@ -543,7 +716,7 @@ struct WaveformView: View {
                         .font(.caption2).foregroundStyle(.secondary).lineLimit(2)
                         .padding(.horizontal, 8)
                 } else {
-                    Canvas { context, size in
+                    WaveformDrawing(deck: deck, color: color) { context, size in
                         let progress = deck.duration > 0 ? min(1, max(0, deck.position / deck.duration)) : 0
                         let count = max(1, min(deck.waveform.count, Int(size.width / 3)))
                         let step = size.width / CGFloat(count)
@@ -568,6 +741,7 @@ struct WaveformView: View {
                         let x = size.width * progress
                         context.fill(Path(CGRect(x: min(max(0, x - 1), max(0, size.width - 2)), y: 0, width: 2, height: size.height)), with: .color(.white))
                     }
+                    .equatable()
                     .clipShape(RoundedRectangle(cornerRadius: 8))
                 }
             }

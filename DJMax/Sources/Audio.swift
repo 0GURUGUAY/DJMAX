@@ -53,7 +53,10 @@ final class Deck: ObservableObject {
     @Published var mid: Double = 0 { didSet { eq.bands[1].gain = Float(mid) } }
     @Published var high: Double = 0 { didSet { eq.bands[2].gain = Float(high) } }
     @Published var error: String?
-    @Published var waveform: [Float] = []
+    @Published var waveform: [Float] = [] {
+        didSet { waveformRevision = UUID() }
+    }
+    private(set) var waveformRevision = UUID()
     @Published var waveformStatus = ""
     @Published var artwork: NSImage?
     @Published var artworkStatus = ""
@@ -491,6 +494,7 @@ final class Deck: ObservableObject {
 
     func refresh() {
         guard playing, let file, let render = player.lastRenderTime,
+              render.isSampleTimeValid || render.isHostTimeValid,
               let time = player.playerTime(forNodeTime: render) else { return }
         let elapsed = max(0, Double(time.sampleTime) / time.sampleRate)
         if let loop {
@@ -506,13 +510,21 @@ final class Deck: ObservableObject {
     }
 }
 
+final class MixerControls: ObservableObject {
+    @Published var crossfader = 0.5 { didSet { onCrossfaderChanged?() } }
+    @Published var headphoneVolume = 0.3 { didSet { onHeadphoneVolumeChanged?() } }
+    var onCrossfaderChanged: (() -> Void)?
+    var onHeadphoneVolumeChanged: (() -> Void)?
+}
+
 final class DJModel: ObservableObject {
     @Published var tracks: [Track] = []
     @Published var libraryQuery = ""
     @Published var librarySort: LibrarySort = .added
     @Published var selectedTrackID: String?
-    @Published var crossfader: Double = 0.5 {
-        didSet { updateFade() }
+    var crossfader: Double {
+        get { mixerControls.crossfader }
+        set { mixerControls.crossfader = newValue }
     }
     @Published var message = "Ajoute un dossier pour commencer."
     @Published private(set) var calculatingBPM: Set<String> = []
@@ -525,9 +537,11 @@ final class DJModel: ObservableObject {
     @Published private(set) var savedAudioRouting: SavedAudioRouting?
     @Published private(set) var cueA = false
     @Published private(set) var cueB = false
-    @Published var headphoneVolume: Double = 0.3 {
-        didSet { updateHeadphoneLevels() }
+    var headphoneVolume: Double {
+        get { mixerControls.headphoneVolume }
+        set { mixerControls.headphoneVolume = newValue }
     }
+    let mixerControls = MixerControls()
     let engine = AVAudioEngine()
     let a: Deck
     let b: Deck
@@ -587,6 +601,26 @@ final class DJModel: ObservableObject {
         deck.load(track)
     }
 
+    func loadAutomatically(_ track: Track) {
+        guard !a.playing || !b.playing else {
+            message = "Les deux platines jouent : mets-en une en pause avant le chargement automatique."
+            return
+        }
+        let deck = !a.playing ? a : b
+        deck.load(track)
+        if deck.error == nil && deck.track?.id == track.id {
+            message = "« \(track.name) » chargé en pause sur la platatine \(deck === a ? "A" : "B")."
+        }
+    }
+
+    func loadSelectedAutomatically() {
+        guard let track = visibleTracks.first(where: { $0.id == selectedTrackID }) else {
+            message = "Sélectionne d’abord un morceau visible dans la bibliothèque."
+            return
+        }
+        loadAutomatically(track)
+    }
+
     init(defaults: UserDefaults = .standard,
          outputs: @escaping () throws -> [AudioOutput] = AudioOutputDiscovery.list) {
         self.defaults = defaults
@@ -601,6 +635,8 @@ final class DJModel: ObservableObject {
             do { savedAudioRouting = try JSONDecoder().decode(SavedAudioRouting.self, from: data) }
             catch { headphoneError = "Configuration audio enregistrée illisible : \(error.localizedDescription)" }
         }
+        mixerControls.onCrossfaderChanged = { [weak self] in self?.updateFade() }
+        mixerControls.onHeadphoneVolumeChanged = { [weak self] in self?.updateHeadphoneLevels() }
         updateFade()
         a.onBeatAnalysis = { [weak self] id, preferred, estimate in self?.applyBeatAnalysis(id, preferred: preferred, estimate: estimate) }
         b.onBeatAnalysis = { [weak self] id, preferred, estimate in self?.applyBeatAnalysis(id, preferred: preferred, estimate: estimate) }
@@ -620,9 +656,11 @@ final class DJModel: ObservableObject {
         }
         if tracks.indices.contains(0) { a.load(tracks[0]) }
         if tracks.indices.contains(1) { b.load(tracks[1]) }
-        timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+        let playbackTimer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
             self?.refreshPlayback()
         }
+        RunLoop.main.add(playbackTimer, forMode: .common)
+        timer = playbackTimer
         deviceObserver = AudioDeviceObserver { [weak self] in
             Task { @MainActor [weak self] in
                 // Leave a freshly connected interface time to publish its channels.
