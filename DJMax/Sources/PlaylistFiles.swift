@@ -10,6 +10,216 @@ struct PlaylistFile: Identifiable {
     var url: URL
     var canRename: Bool
     var format: String
+    var bpm: Double? = nil
+    var level: Double? = nil
+    var duration: Double? = nil
+}
+
+enum PlaylistColor: String, Codable, CaseIterable {
+    case red, orange, yellow, green, blue, purple, pink
+
+    var title: String {
+        switch self {
+        case .red: return "Rouge"
+        case .orange: return "Orange"
+        case .yellow: return "Jaune"
+        case .green: return "Vert"
+        case .blue: return "Bleu"
+        case .purple: return "Violet"
+        case .pink: return "Rose"
+        }
+    }
+}
+
+struct PlaylistColumn: Identifiable {
+    let id: UUID
+    var name: String
+    var color: PlaylistColor?
+    var fileIDs: [UUID]
+
+    init(id: UUID = UUID(), name: String = "", color: PlaylistColor? = nil, fileIDs: [UUID] = []) {
+        self.id = id
+        self.name = name
+        self.color = color
+        self.fileIDs = fileIDs
+    }
+}
+
+/// A column as shown by the DJ library.
+struct PlaylistGroup: Equatable, Identifiable {
+    let id: UUID
+    let name: String
+    let color: PlaylistColor?
+    let paths: [String]
+
+    static func make(columns: [PlaylistColumn], files: [PlaylistFile]) -> [PlaylistGroup] {
+        let paths = Dictionary(uniqueKeysWithValues: files.map { ($0.id, $0.url.standardizedFileURL.path) })
+        return columns.enumerated().compactMap { index, column in
+            let members = column.fileIDs.compactMap { paths[$0] }
+            guard !members.isEmpty else { return nil }
+            let name = column.name.isEmpty ? "TRANCHE \(String(format: "%02d", index + 1))" : column.name
+            return PlaylistGroup(id: column.id, name: name, color: column.color, paths: members)
+        }
+    }
+}
+
+struct SavedPlaylist: Codable {
+    struct Column: Codable {
+        let name: String
+        let color: PlaylistColor?
+        let paths: [String]
+    }
+
+    let folder: String?
+    let columns: [Column]
+    let excluded: [String]
+
+    init(folder: URL?, columns: [PlaylistColumn], files: [PlaylistFile], excluded: Set<String> = []) {
+        let paths = Dictionary(uniqueKeysWithValues: files.map { ($0.id, $0.url.standardizedFileURL.path) })
+        self.folder = folder?.standardizedFileURL.path
+        self.columns = columns.map {
+            Column(name: $0.name, color: $0.color, paths: $0.fileIDs.compactMap { paths[$0] })
+        }
+        self.excluded = excluded.sorted()
+    }
+
+    /// Files listed here but not found in `loaded` (added one by one) are read again; missing ones are skipped.
+    /// Files the saved list does not know about go into new columns at the end, unless they were removed.
+    func restore(_ loaded: [PlaylistFile]) -> (files: [PlaylistFile], columns: [PlaylistColumn]) {
+        var available = Dictionary(grouping: loaded) { $0.url.standardizedFileURL.path }
+        var files: [PlaylistFile] = []
+        var restored: [PlaylistColumn] = []
+        for column in columns {
+            let members = column.paths.compactMap { path -> PlaylistFile? in
+                if let file = available[path]?.first {
+                    available[path]?.removeFirst()
+                    return file
+                }
+                let url = URL(fileURLWithPath: path)
+                guard url.deletingLastPathComponent().path != folder else { return nil }
+                return try? PlaylistFiles.makeFile(url, canRename: false)
+            }
+            guard !members.isEmpty else { continue }
+            files += members
+            restored.append(PlaylistColumn(name: column.name, color: column.color, fileIDs: members.map(\.id)))
+        }
+        let used = Set(files.map(\.id))
+        let others = loaded.filter {
+            !used.contains($0.id) && !excluded.contains($0.url.standardizedFileURL.path)
+        }
+        return (files + others, restored + PlaylistArrangement.split(others))
+    }
+}
+
+struct PlaylistStore {
+    private struct Contents: Codable {
+        var lastKey: String?
+        var lists: [String: SavedPlaylist] = [:]
+    }
+
+    private let key = "DJMax.playlists.v1"
+    var defaults: UserDefaults = .standard
+
+    private var contents: Contents {
+        defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(Contents.self, from: $0) } ?? Contents()
+    }
+
+    var last: SavedPlaylist? {
+        let contents = contents
+        return contents.lastKey.flatMap { contents.lists[$0] }
+    }
+
+    func list(for folder: URL) -> SavedPlaylist? {
+        contents.lists[folder.standardizedFileURL.path]
+    }
+
+    func save(_ list: SavedPlaylist) {
+        var contents = contents
+        contents.lastKey = list.folder ?? ""
+        contents.lists[list.folder ?? ""] = list
+        if let data = try? JSONEncoder().encode(contents) { defaults.set(data, forKey: key) }
+    }
+}
+
+enum PlaylistArrangement {
+    static let targetDuration = 30 * 60.0
+
+    static func startsNewColumn(currentDuration: Double, adding nextDuration: Double) -> Bool {
+        guard currentDuration > 0 else { return false }
+        if currentDuration >= targetDuration { return true }
+        let nextTotal = currentDuration + nextDuration
+        guard nextTotal > targetDuration else { return false }
+        return targetDuration - currentDuration < nextTotal - targetDuration
+    }
+
+    static func split(_ files: [PlaylistFile]) -> [PlaylistColumn] {
+        var columns: [PlaylistColumn] = []
+        var currentIDs: [UUID] = []
+        var currentDuration = 0.0
+
+        for file in files {
+            let duration = file.duration.flatMap { $0.isFinite && $0 > 0 ? $0 : nil } ?? 0
+            if !currentIDs.isEmpty && startsNewColumn(currentDuration: currentDuration, adding: duration) {
+                columns.append(PlaylistColumn(fileIDs: currentIDs))
+                currentIDs = []
+                currentDuration = 0
+            }
+            currentIDs.append(file.id)
+            currentDuration += duration
+        }
+
+        if !currentIDs.isEmpty {
+            columns.append(PlaylistColumn(fileIDs: currentIDs))
+        }
+        return columns
+    }
+
+    /// The moved column takes the place of the destination column.
+    static func movingColumn(
+        _ sourceID: UUID,
+        in columns: [PlaylistColumn],
+        to destinationID: UUID
+    ) -> [PlaylistColumn]? {
+        guard sourceID != destinationID,
+              let source = columns.firstIndex(where: { $0.id == sourceID }),
+              let destination = columns.firstIndex(where: { $0.id == destinationID }) else { return nil }
+        var result = columns
+        result.insert(result.remove(at: source), at: destination)
+        return result
+    }
+
+    static func moving(
+        _ sourceID: UUID,
+        in columns: [PlaylistColumn],
+        to destinationColumnID: UUID?,
+        before destinationID: UUID?
+    ) -> [PlaylistColumn]? {
+        guard sourceID != destinationID,
+              columns.contains(where: { $0.fileIDs.contains(sourceID) }) else { return nil }
+        if let destinationColumnID, !columns.contains(where: { $0.id == destinationColumnID }) { return nil }
+        if let destinationID,
+           !columns.contains(where: { $0.id == destinationColumnID && $0.fileIDs.contains(destinationID) }) {
+            return nil
+        }
+
+        var result = columns
+        for index in result.indices {
+            result[index].fileIDs.removeAll { $0 == sourceID }
+        }
+        if destinationColumnID == nil {
+            result.append(PlaylistColumn())
+        }
+        guard let targetColumnID = destinationColumnID ?? result.last?.id,
+              let targetIndex = result.firstIndex(where: { $0.id == targetColumnID }) else {
+            return nil
+        }
+        let insertionIndex = destinationID.flatMap { id in
+            result[targetIndex].fileIDs.firstIndex(of: id)
+        } ?? result[targetIndex].fileIDs.endIndex
+        result[targetIndex].fileIDs.insert(sourceID, at: insertionIndex)
+        result.removeAll { $0.fileIDs.isEmpty }
+        return result
+    }
 }
 
 struct FileIdentity: Equatable {
@@ -91,12 +301,16 @@ enum PlaylistFiles {
     static func makeFile(_ url: URL, canRename: Bool) throws -> PlaylistFile {
         let identity = try FileIdentity.read(url)
         let description: String
+        var duration: Double?
         do {
             let audio = try AVAudioFile(forReading: url)
             let stream = audio.fileFormat.streamDescription.pointee
             guard stream.mSampleRate.isFinite, stream.mSampleRate > 0, stream.mSampleRate < 1_000_000 else {
                 throw PlaylistError.message("Fréquence audio invalide.")
             }
+            let sampleRate = audio.processingFormat.sampleRate
+            let seconds = sampleRate.isFinite && sampleRate > 0 ? Double(audio.length) / sampleRate : .nan
+            duration = seconds.isFinite && seconds > 0 ? seconds : nil
             let pcm = stream.mFormatID == kAudioFormatLinearPCM
             let encoding = pcm ? ((stream.mFormatFlags & kAudioFormatFlagIsFloat) != 0 ? "flottant" : "PCM") : "codec audio"
             let standard = pcm && (stream.mFormatFlags & kAudioFormatFlagIsFloat) == 0 &&
@@ -106,7 +320,8 @@ enum PlaylistFiles {
             description = "Format non reconnu : compatibilité audio à vérifier."
         }
         return PlaylistFile(name: url.lastPathComponent, title: initialTitle(url.lastPathComponent),
-                            identity: identity, url: url, canRename: canRename, format: description)
+                            identity: identity, url: url, canRename: canRename, format: description,
+                            duration: duration)
     }
 
     private static func key(_ name: String) -> String {

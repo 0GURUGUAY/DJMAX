@@ -7,6 +7,39 @@ struct PlaylistCheck {
     }
 
     static func main() throws {
+        let testIdentity = FileIdentity(device: 0, inode: 0, size: 0, modifiedSeconds: 0, modifiedNanoseconds: 0)
+        func timedFile(_ index: Int, minutes: Double) -> PlaylistFile {
+            PlaylistFile(name: "\(index)", title: "\(index)", identity: testIdentity,
+                         url: URL(fileURLWithPath: "/\(index).wav"), canRename: false,
+                         format: "WAV", duration: minutes * 60)
+        }
+        let timedFiles = [15.0, 15.0, 15.0, 15.0, 5.0].enumerated().map {
+            timedFile($0.offset, minutes: $0.element)
+        }
+        let columns = PlaylistArrangement.split(timedFiles)
+        require(columns.map(\.fileIDs.count) == [2, 2, 1], "split in order around 30 minutes")
+        let closestFit = PlaylistArrangement.split([timedFile(5, minutes: 26), timedFile(6, minutes: 5)])
+        require(closestFit.count == 1, "allow a small overshoot when it is closer to 30 minutes")
+        let nextColumn = PlaylistArrangement.split([timedFile(7, minutes: 26), timedFile(8, minutes: 10)])
+        require(nextColumn.map(\.fileIDs.count) == [1, 1], "start a new column when overshooting is farther")
+        let moved = PlaylistArrangement.moving(
+            timedFiles[0].id,
+            in: columns,
+            to: columns[1].id,
+            before: timedFiles[2].id
+        )
+        require(moved?.flatMap(\.fileIDs) ==
+                [timedFiles[1].id, timedFiles[0].id, timedFiles[2].id, timedFiles[3].id, timedFiles[4].id],
+                "move between columns and preserve order")
+        let newColumn = PlaylistArrangement.moving(
+            timedFiles[4].id,
+            in: columns,
+            to: nil,
+            before: nil
+        )
+        require(newColumn?.count == 3 && newColumn?.last?.fileIDs == [timedFiles[4].id],
+                "move into a new final column")
+
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("djmax-playlist-test-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -21,6 +54,23 @@ struct PlaylistCheck {
         var files = try PlaylistFiles.load(directory)
         require(files.count == 2, "ignore auxiliary files and symlinks")
         require(files[0].title == "Intro", "remove old prefix")
+
+        let suite = "DJMax.playlist-store.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = PlaylistStore(defaults: defaults)
+        store.save(SavedPlaylist(folder: directory,
+                                 columns: [PlaylistColumn(name: "Peak time", color: .red, fileIDs: [files[1].id])],
+                                 files: files))
+        let reloaded = store.last!.restore(try PlaylistFiles.load(directory))
+        require(reloaded.columns.map(\.color) == [.red, nil], "restore column colors")
+        let reordered = PlaylistArrangement.movingColumn(reloaded.columns[1].id,
+                                                         in: reloaded.columns,
+                                                         to: reloaded.columns[0].id)!
+        require(reordered.map(\.name) == ["", "Peak time"] && reordered[1].color == .red, "move a column")
+        require(reloaded.columns.map(\.name) == ["Peak time", ""] &&
+                reloaded.files.map(\.name) == ["002 - Fin.wav", "001 - Intro.wav"],
+                "restore names and order, keeping unsaved files at the end")
         files.swapAt(0, 1)
         files = try PlaylistFiles.rename(files, in: directory)
         let first = try Data(contentsOf: directory.appendingPathComponent("001 - Fin.wav"))

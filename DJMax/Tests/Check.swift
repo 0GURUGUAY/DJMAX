@@ -30,6 +30,12 @@ struct Check {
         require(DJMath.equalizerGain(0) == -24, "EQ minimum")
         require(DJMath.equalizerGain(64) == 0, "EQ center")
         require(DJMath.equalizerGain(127) == 12, "EQ maximum")
+        require(DJMath.jogPosition(start: 5, translation: 80, duration: 10) == 6 &&
+                DJMath.jogPosition(start: 5, translation: -40, duration: 10) == 4.5,
+                "fine seek follows drag in both directions")
+        require(DJMath.jogPosition(start: 0.1, translation: -80, duration: 10) == 0 &&
+                DJMath.jogPosition(start: 9.9, translation: 80, duration: 10) == 10,
+                "fine seek is bounded by the track")
         require(abs((DJMath.beatAtOrBefore(2.37, bpm: 120, offset: 0.14) ?? -1) - 2.14) < 0.0001, "preceding beat")
         require(abs((DJMath.beatAtOrBefore(0, bpm: 120, offset: 0.14) ?? -1) - 0.14) < 0.0001, "first available beat")
         require(DJMath.beatAtOrBefore(1, bpm: 0, offset: 0) == nil, "invalid beat grid")
@@ -43,6 +49,17 @@ struct Check {
                 DJMath.visibleLoopRange(nil, start: 0, duration: 10) == nil &&
                 DJMath.visibleLoopRange(4..<8, start: 0, duration: 0) == nil,
                 "no highlight outside the view or without an active loop")
+        var playhead = Playhead()
+        playhead.set(10, rate: 1.25, at: 100)
+        require(abs(playhead.position(at: 100.04) - 10.05) < 1e-9, "displayed position advances at the playback rate")
+        playhead.follow(10.14, rate: 1.25, at: 100.1)
+        let nudged = playhead.position(at: 100.1)
+        require(nudged > 10.125 && nudged < 10.13, "a reading one audio block away only nudges the displayed position")
+        playhead.follow(42, rate: 1.25, at: 100.2)
+        require(playhead.position(at: 100.2) == 42, "displayed position follows a jump at once")
+        playhead.set(7.9, rate: 1, at: 0)
+        require(abs(playhead.position(at: 0.3, loop: 4..<8) - 4.2) < 1e-9 &&
+                abs(playhead.position(at: 0.3) - 8.2) < 1e-9, "displayed position wraps only inside a repeating loop")
         let aligned = DJMath.alignedPosition(position: 2.2, duration: 12, bpm: 125, offset: 0.2,
                                              referencePosition: 4.265, referenceBPM: 120, referenceOffset: 0.14)
         require(aligned != nil && abs(((aligned! - 0.2) / 0.48).truncatingRemainder(dividingBy: 1) - 0.25) < 0.0001,
@@ -127,10 +144,44 @@ struct Check {
             }
             try file.write(from: buffer)
         }
-        let peaks = try TrackVisuals.waveform(url: url, binCount: 100)
+        do {
+            let stream = DeckStream()
+            let input = try AVAudioFile(forReading: url)
+            stream.load(try AVAudioFile(forReading: url))
+            let start: AVAudioFramePosition = 22050
+            let end: AVAudioFramePosition = 24255
+            let frames = AVAudioFrameCount(end - start)
+            let reference = AVAudioPCMBuffer(pcmFormat: input.processingFormat, frameCapacity: frames)!
+            input.framePosition = start
+            try input.read(into: reference, frameCount: frames)
+            let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096)!
+            func renderPreview() {
+                var silence: ObjCBool = false
+                _ = stream.render(4096, into: output.mutableAudioBufferList, isSilence: &silence)
+            }
+            stream.seek(to: end, keepingLoop: false)
+            try stream.preview(from: start, to: end)
+            renderPreview()
+            require(abs(output.floatChannelData![0][1000] - reference.floatChannelData![0][1000]) < 0.00001,
+                    "fine seek previews traversed audio forwards")
+            require(output.floatChannelData![0][Int(frames)] == 0 && stream.state.frame == end,
+                    "preview ends in silence without moving the paused playhead")
+            stream.seek(to: start, keepingLoop: false)
+            try stream.preview(from: end, to: start)
+            renderPreview()
+            require(abs(output.floatChannelData![0][1000] - reference.floatChannelData![0][Int(frames) - 1001]) < 0.00001,
+                    "fine seek previews traversed audio backwards")
+            try stream.preview(from: start, to: end)
+            stream.stopPreview()
+            renderPreview()
+            require(output.floatChannelData![0][1000] == 0, "ending a gesture stops preview")
+        }
+        let visualAnalysis = try TrackVisuals.analyze(url: url, binCount: 100)
+        let peaks = visualAnalysis.waveform
         require(peaks.count == 100, "waveform size")
         require(peaks[0] == 0 && peaks[24] == 0, "waveform silence")
         require(peaks[50] > 0.9 && peaks[99] > 0.9, "waveform signal")
+        require((0.45...0.55).contains(visualAnalysis.relativeLevel), "relative audio level")
         let duration = try await TrackVisuals.duration(url: url)
         require(abs(duration - 1) < 0.001, "library duration from audio metadata")
         do {
@@ -156,6 +207,19 @@ struct Check {
             try await Task.sleep(nanoseconds: 20_000_000)
         }
         require(!deck.waveform.isEmpty, "asynchronous waveform")
+        deck.fineSeek(0.5)
+        require(!deck.playing && abs(deck.position - 0.5) < 0.001 && deck.error == nil,
+                "fine seek keeps the deck paused at the selected position")
+        let previewOutput = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096)!
+        var previewEnergy: Float = 0
+        for _ in 0..<8 {
+            let result = try engine.renderOffline(4096, to: previewOutput)
+            require(result == .success, "fine seek render")
+            for frame in 0..<Int(previewOutput.frameLength) { previewEnergy += abs(previewOutput.floatChannelData![0][frame]) }
+        }
+        require(previewEnergy > 1 && abs(deck.position - 0.5) < 0.001,
+                "paused fine seek is audible through the deck without moving its position")
+        deck.seek(0)
         deck.toggle()
         require(deck.playing, "play")
         let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096)!
@@ -168,8 +232,11 @@ struct Check {
         require(energy > 1, "audible output")
         deck.seek(0.5)
         require(abs(deck.position - 0.5) < 0.001 && deck.playing, "seek")
+        require(abs(deck.displayPosition(at: Date().addingTimeInterval(0.04)) - 0.54) < 0.02,
+                "displayed position moves on between refreshes while playing")
         deck.toggle()
         require(!deck.playing, "pause")
+        require(deck.displayPosition(at: Date().addingTimeInterval(1)) == deck.position, "displayed position holds while paused")
         secondDeck.load(Track(url: url))
         secondDeck.toggle()
         require(secondDeck.playing, "second deck play")
@@ -297,16 +364,19 @@ struct Check {
             let deck = Deck(engine: engine)
             let outputFormat = AVAudioFormat(standardFormatWithSampleRate: outputRate, channels: 2)!
             let blockSize = AVAudioFrameCount(outputRate / 10)
-            let player = engine.attachedNodes.first { $0 is AVAudioPlayerNode }!
+            let sourceNode = engine.attachedNodes.first { $0 is AVAudioSourceNode }!
+            let input = engine.outputConnectionPoints(for: sourceNode, outputBus: 0).first!.node!
             let pitch = engine.attachedNodes.first { $0 is AVAudioUnitTimePitch }!
             let eq = engine.attachedNodes.first { $0 is AVAudioUnitEQ }!
-            let mixer = engine.attachedNodes.first { $0 is AVAudioMixerNode && $0 !== engine.mainMixerNode }!
+            let mixer = engine.attachedNodes.first {
+                $0 is AVAudioMixerNode && $0 !== engine.mainMixerNode && $0 !== input
+            }!
             func connect(_ format: AVAudioFormat) {
-                engine.disconnectNodeOutput(player)
+                engine.disconnectNodeOutput(input)
                 engine.disconnectNodeOutput(pitch)
                 engine.disconnectNodeOutput(eq)
                 engine.disconnectNodeOutput(mixer)
-                engine.connect(player, to: pitch, format: format)
+                engine.connect(input, to: pitch, format: format)
                 engine.connect(pitch, to: eq, format: format)
                 engine.connect(eq, to: mixer, format: format)
                 engine.connect(mixer, to: engine.mainMixerNode, format: format)
@@ -320,7 +390,7 @@ struct Check {
             try engine.enableManualRenderingMode(.offline, format: outputFormat, maximumFrameCount: blockSize)
             deck.toggle()
             require(deck.error == nil && deck.playing, "tempo test playback")
-            require(player.outputFormat(forBus: 0).sampleRate == outputRate, "test player sample rate")
+            require(input.outputFormat(forBus: 0).sampleRate == outputRate, "test deck sample rate")
             let buffer = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: blockSize)!
             let binSize = Int(outputRate / 100)
             var active = false
@@ -372,10 +442,11 @@ struct Check {
                 for beats in [4, 8] {
                     let engine = AVAudioEngine()
                     let deck = Deck(engine: engine)
-                    let player = engine.attachedNodes.first { $0 is AVAudioPlayerNode }!
+                    let source = engine.attachedNodes.first { $0 is AVAudioSourceNode }!
+                    let input = engine.outputConnectionPoints(for: source, outputBus: 0).first!.node!
                     let pitch = engine.attachedNodes.first { $0 is AVAudioUnitTimePitch }!
-                    engine.disconnectNodeOutput(player)
-                    engine.connect(player, to: pitch, format: AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 2)!)
+                    engine.disconnectNodeOutput(input)
+                    engine.connect(input, to: pitch, format: AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 2)!)
                     deck.load(Track(url: beatURL, bpm: bpm, beatOffset: 0))
                     deck.toggleLoop(beats)
                     require(deck.loop?.beats == beats, "fractional BPM conversion \(bpm) at \(sampleRate): \(deck.error ?? "")")
@@ -467,6 +538,29 @@ struct Check {
             }
             for _ in 0..<8 { try file.write(from: tone) }
         }
+        let meterSuite = "DJMax.meter-tests.\(UUID().uuidString)"
+        let meterDefaults = UserDefaults(suiteName: meterSuite)!
+        defer { meterDefaults.removePersistentDomain(forName: meterSuite) }
+        let meterModel = DJModel(defaults: meterDefaults)
+        try meterModel.engine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: 4096)
+        meterModel.crossfader = 0
+        meterModel.a.load(Track(url: toneURL))
+        meterModel.a.toggle()
+        let meterBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096)!
+        for _ in 0..<12 {
+            let result = try meterModel.engine.renderOffline(4096, to: meterBuffer)
+            require(result == .success, "signal meter render")
+        }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        require(meterModel.signalMeter.level > 0.1, "signal meter responds to audible default output")
+        meterModel.a.volume = 0
+        require(meterModel.signalMeter.level == 0, "signal meter follows deck volume")
+        meterModel.a.volume = 0.8
+        require(meterModel.signalMeter.level > 0.1, "signal meter recovers when volume is raised")
+        meterModel.crossfader = 1
+        require(meterModel.signalMeter.level == 0, "signal meter follows the crossfader")
+        meterModel.a.toggle()
+        meterModel.engine.stop()
         let continuousEngine = AVAudioEngine()
         let continuousDeck = Deck(engine: continuousEngine)
         try continuousEngine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: 441)
@@ -493,6 +587,70 @@ struct Check {
         }
         require(silentWindows == 0, "loop activation interrupts audio in \(silentWindows) ten-millisecond windows")
         continuousEngine.stop()
+
+        // Entering, repeating and leaving a loop must play exactly the audio of an unrolled file.
+        let exactURL = FileManager.default.temporaryDirectory.appendingPathComponent("djmax-exact-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: exactURL) }
+        let unrolledURL = FileManager.default.temporaryDirectory.appendingPathComponent("djmax-unrolled-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: unrolledURL) }
+        var exactSeed: UInt64 = 2024
+        let exactSamples: [Float] = (0..<264600).map { _ in
+            exactSeed = 6364136223846793005 &* exactSeed &+ 1
+            return Float(Double(exactSeed >> 40) / Double(1 << 24) - 0.5) * 0.4
+        }
+        let exactLoop = 50274..<138474
+        let unrolledSamples = Array(exactSamples[..<exactLoop.upperBound] + exactSamples[exactLoop]
+                                    + exactSamples[exactLoop] + exactSamples[exactLoop.upperBound...])
+        for (samples, target) in [(exactSamples, exactURL), (unrolledSamples, unrolledURL)] {
+            let file = try AVAudioFile(forWriting: target, settings: format.settings)
+            let samplesBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count))!
+            samplesBuffer.frameLength = samplesBuffer.frameCapacity
+            for channel in 0..<2 {
+                for frame in samples.indices { samplesBuffer.floatChannelData![channel][frame] = samples[frame] }
+            }
+            try file.write(from: samplesBuffer)
+        }
+        func renderExact(_ source: URL, looping: Bool) throws -> (audio: [Float], position: Double) {
+            let engine = AVAudioEngine()
+            let deck = Deck(engine: engine)
+            try engine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: 441)
+            deck.load(Track(url: source, bpm: 120, beatOffset: 0.14))
+            deck.toggle()
+            let block = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 441)!
+            var output: [Float] = []
+            for index in 0..<850 {
+                if looping, index == 150 || index == 600 { deck.toggleLoop(4) }
+                let result = try engine.renderOffline(441, to: block)
+                require(result == .success, "exact loop render")
+                output.append(contentsOf: UnsafeBufferPointer(start: block.floatChannelData![0], count: 441))
+            }
+            deck.refresh()
+            require(deck.loop == nil, "loop released")
+            engine.stop()
+            return (output, deck.position)
+        }
+        let looped = try renderExact(exactURL, looping: true)
+        let unrolled = try renderExact(unrolledURL, looping: false)
+        let loopDifference = zip(looped.audio, unrolled.audio).map { abs($0 - $1) }.max() ?? 1
+        require(loopDifference < 0.00001 && (looped.audio.map(abs).max() ?? 0) > 0.05,
+                "loop transitions keep the audio exact: \(loopDifference)")
+        require(abs(looped.position - (unrolled.position - 4)) < 0.001,
+                "a released loop plays on past its end: \(looped.position) vs \(unrolled.position)")
+
+        let endEngine = AVAudioEngine()
+        let endDeck = Deck(engine: endEngine)
+        try endEngine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: 4096)
+        endDeck.load(Track(url: url))
+        endDeck.toggle()
+        for _ in 0..<12 {
+            let result = try endEngine.renderOffline(4096, to: buffer)
+            require(result == .success, "end of track render")
+        }
+        endDeck.refresh()
+        require(!endDeck.playing && endDeck.position == endDeck.duration, "playback stops at the end of the track")
+        endDeck.toggle()
+        require(endDeck.playing && endDeck.position == 0, "a finished track restarts from the beginning")
+        endEngine.stop()
 
         func syncedOnsets(muteReference: Bool, referenceRate: Double = 1, targetAlreadyPlaying: Bool = false) throws -> [Double] {
             let suiteName = "DJMax.sync-tests.\(UUID().uuidString)"
@@ -561,6 +719,46 @@ struct Check {
         require(startupModel.a.track?.id == beatURL.path && startupModel.b.track?.id == syncURL.path,
                 "first two saved tracks load on startup")
         require(!startupModel.a.playing && !startupModel.b.playing, "startup does not play audio")
+
+        let playlistSyncSuite = "DJMax.playlist-sync.\(UUID().uuidString)"
+        let playlistSyncDefaults = UserDefaults(suiteName: playlistSyncSuite)!
+        defer { playlistSyncDefaults.removePersistentDomain(forName: playlistSyncSuite) }
+        let playlistFolder = FileManager.default.temporaryDirectory.appendingPathComponent("djmax-playlist-sync-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: playlistFolder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: playlistFolder) }
+        let renamedURL = playlistFolder.appendingPathComponent("001 - Renamed.wav")
+        let additionalURL = playlistFolder.appendingPathComponent("other.aiff")
+        try Data("renamed".utf8).write(to: renamedURL)
+        try Data("other".utf8).write(to: additionalURL)
+        let oldURL = playlistFolder.appendingPathComponent("old-name.wav")
+        let staleURL = playlistFolder.appendingPathComponent("older-name.wav")
+        let playlistIdentity = FileIdentity(device: 0, inode: 0, size: 0, modifiedSeconds: 0, modifiedNanoseconds: 0)
+        let originalPlaylistFile = PlaylistFile(name: oldURL.lastPathComponent, title: "Renamed",
+                                                identity: playlistIdentity, url: oldURL, canRename: true, format: "WAV")
+        let renamedPlaylistFile = PlaylistFile(name: renamedURL.lastPathComponent, title: "Renamed",
+                                               identity: playlistIdentity, url: renamedURL, canRename: true, format: "WAV")
+        let playlistSyncModel = DJModel(defaults: playlistSyncDefaults)
+        let oldTrack = Track(url: oldURL, bpm: 123, cues: [1, 2, nil, nil],
+                             beatOffset: 0.25, bpmIsEstimated: false, beatIsManual: true)
+        playlistSyncModel.tracks = [oldTrack, Track(url: renamedURL, bpm: 140),
+                                    Track(url: staleURL), Track(url: additionalURL)]
+        playlistSyncModel.selectedTrackID = oldTrack.id
+        playlistSyncModel.a.track = oldTrack
+        playlistSyncModel.synchronizeRenamedPlaylist(
+            from: [originalPlaylistFile],
+            to: [renamedPlaylistFile],
+            in: playlistFolder
+        )
+        require(playlistSyncModel.tracks.map(\.id) == [renamedURL.path, additionalURL.path],
+                "renaming a playlist replaces old library paths and prunes stale entries")
+        require(playlistSyncModel.tracks[0].bpm == 123 &&
+                playlistSyncModel.tracks[0].cues == [1, 2, nil, nil] &&
+                playlistSyncModel.tracks[0].beatOffset == 0.25,
+                "renaming a playlist preserves DJ metadata")
+        require(playlistSyncModel.selectedTrackID == renamedURL.path &&
+                playlistSyncModel.a.track?.id == renamedURL.path,
+                "renaming a playlist updates selection and loaded deck identity")
+
         let missing = URL(fileURLWithPath: "/nonexistent/djmax-missing-\(UUID().uuidString).wav")
         startupDefaults.set(try JSONEncoder().encode([Track(url: missing), startupTracks[1]]), forKey: "DJMax.library.v1")
         let missingStartup = DJModel(defaults: startupDefaults)
@@ -576,6 +774,18 @@ struct Check {
         let zeta = Track(url: URL(fileURLWithPath: "/tmp/Zeta.wav"), bpm: 90)
         sortModel.tracks = [zeta, beta, alpha]
         require(sortModel.visibleTracks.map(\.id) == [zeta.id, beta.id, alpha.id], "default order remains unchanged")
+        let group = PlaylistGroup(id: UUID(), name: "Warm-up", color: .blue,
+                                  paths: [alpha.url.standardizedFileURL.path, "/tmp/Gamma.wav"])
+        sortModel.showPlaylist([group])
+        require(sortModel.visibleTracks.map(\.name) == ["Alpha", "Gamma", "Zeta", "Beta"],
+                "Liste songs come first, in Liste order, and missing ones are added")
+        require(sortModel.playlistGroup(for: alpha)?.color == .blue && sortModel.playlistGroup(for: zeta) == nil,
+                "library knows each song's column")
+        require(sortModel.visibleColumns.map { $0.group?.name } == ["Warm-up", nil] &&
+                sortModel.visibleColumns.map { $0.tracks.map(\.name) } == [["Alpha", "Gamma"], ["Zeta", "Beta"]],
+                "library columns follow the Liste, other songs last")
+        sortModel.showPlaylist([])
+        sortModel.tracks = [zeta, beta, alpha]
         sortModel.librarySort = .nameAscending
         require(sortModel.visibleTracks.map(\.id) == [alpha.id, beta.id, zeta.id], "name ascending")
         sortModel.librarySort = .nameDescending
@@ -742,6 +952,9 @@ struct Check {
             require(result == .success, "headphone routing render")
             for channel in 0..<6 { channelSums[channel] += channelEnergy(channel) }
         }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        require(routeB.signalLevel > 0,
+                "signal meter receives pre-fader audio when decks are connected to the headphone matrix")
         require(channelSums[0] < 0.001 && channelSums[1] < 0.001, "unused outputs remain silent")
         require(channelSums[2] < 0.001 && channelSums[3] < 0.001, "headphone-only deck does not leak to main output")
         require(channelSums[4] > 1 && channelSums[5] > 1, "pre-fader deck reaches headphone pair")
@@ -765,6 +978,18 @@ struct Check {
         }
         require(channelSums[2] > 1 && channelSums[3] > 1, "main remains audible")
         require(channelSums[4] < 0.001 && channelSums[5] < 0.001, "unselected decks do not leak to headphones")
+        routeA.toggle()
+        routeB.toggle()
+        try routing.deactivate(engine: routeEngine, a: routeA, b: routeB)
+        routeB.volume = 0.8
+        routeB.setFade(1)
+        routeB.toggle()
+        for _ in 0..<8 {
+            let result = try routeEngine.renderOffline(4096, to: routeBuffer)
+            require(result == .success, "restored output render")
+        }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        require(routeB.signalLevel > 0, "signal meter works after restoring the default output")
         routeEngine.stop()
 
         let wideEngine = AVAudioEngine()
@@ -850,6 +1075,25 @@ struct Check {
         syncCheck.engine.stop()
         let model = DJModel(defaults: defaults)
         model.tracks = [Track(url: url), Track(url: beatURL)]
+        let protectedSuite = "DJMax.protected-load.\(UUID().uuidString)"
+        let protectedDefaults = UserDefaults(suiteName: protectedSuite)!
+        defer { protectedDefaults.removePersistentDomain(forName: protectedSuite) }
+        let protectedModel = DJModel(defaults: protectedDefaults)
+        protectedModel.a.load(Track(url: url))
+        protectedModel.a.playing = true
+        protectedModel.load(Track(url: beatURL), onto: protectedModel.a, label: "A")
+        require(protectedModel.a.playing && protectedModel.a.track?.id == url.path &&
+                protectedModel.b.track?.id == beatURL.path,
+                "loading onto a playing deck redirects to the other deck")
+        protectedModel.b.playing = true
+        protectedModel.load(Track(url: beatURL), onto: protectedModel.a, label: "A")
+        require(protectedModel.a.playing && protectedModel.a.track?.id == url.path &&
+                protectedModel.b.playing && protectedModel.b.track?.id == beatURL.path &&
+                protectedModel.message.contains("Les deux platines jouent"),
+                "loading is refused while both decks are playing")
+        protectedModel.a.playing = false
+        protectedModel.b.playing = false
+        protectedModel.engine.stop()
         let learnSuite = "DJMax.midi-learning.\(UUID().uuidString)"
         let learnDefaults = UserDefaults(suiteName: learnSuite)!
         defer { learnDefaults.removePersistentDomain(forName: learnSuite) }
@@ -989,6 +1233,15 @@ struct Check {
         require(model.a.waveform.count >= 1100, "detailed waveform resolution")
         require(abs((model.tracks[0].bpm ?? 0) - 120) < 2, "automatic BPM saved")
         require(model.tracks[0].bpmIsEstimated == true && model.tracks[0].beatOffset != nil, "automatic beat grid saved")
+        for slot in 0..<4 {
+            let position = DJMath.jogPosition(start: 2, translation: Double(slot + 1) * 20, duration: model.a.duration)
+            model.a.seek(position)
+            model.cue(slot, deck: model.a)
+            require(model.tracks[0].cues[slot] == position, "fine position saved as cue \(slot + 1)")
+        }
+        model.a.seek(0)
+        model.cue(3, deck: model.a)
+        require(model.a.position == 3, "saved cue recalls fine position")
         model.setBPM(123, for: beatURL.path)
         model.a.seek(2.25)
         model.setBeat(model.a)

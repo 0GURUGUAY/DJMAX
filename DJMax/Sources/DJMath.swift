@@ -1,6 +1,39 @@
 import Foundation
 
+/// Estimates the playback position between two readings of the audio engine, so that a display can
+/// follow it at screen rate. Audio advances in blocks: a reading close to the estimate only nudges
+/// it, and a larger gap (seek, stall) is followed at once.
+struct Playhead {
+    private var position = 0.0
+    private var time = 0.0
+    /// Track seconds per second, 0 while paused.
+    private var rate = 0.0
+
+    /// A repeating `loop` brings the estimate back to its start, as the audio does.
+    func position(at now: Double, loop: Range<Double>? = nil) -> Double {
+        let value = position + max(0, now - time) * rate
+        guard let loop, !loop.isEmpty, position < loop.upperBound, value >= loop.upperBound else { return value }
+        return loop.lowerBound + (value - loop.upperBound).truncatingRemainder(dividingBy: loop.upperBound - loop.lowerBound)
+    }
+
+    mutating func set(_ position: Double, rate: Double, at now: Double) {
+        self.position = position
+        self.rate = rate
+        time = now
+    }
+
+    mutating func follow(_ reading: Double, rate: Double, at now: Double, loop: Range<Double>? = nil) {
+        let estimate = position(at: now, loop: loop)
+        let error = reading - estimate
+        set(abs(error) > 0.15 ? reading : estimate + error * 0.15, rate: rate, at: now)
+    }
+}
+
 enum DJMath {
+    static func jogPosition(start: Double, translation: Double, duration: Double) -> Double {
+        min(duration, max(0, start + translation / 80))
+    }
+
     static func visibleLoopRange(_ loop: Range<Double>?, start: Double, duration: Double) -> Range<Double>? {
         guard let loop, start.isFinite, duration.isFinite, duration > 0,
               loop.lowerBound.isFinite, loop.upperBound.isFinite else { return nil }

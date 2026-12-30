@@ -129,7 +129,7 @@ struct ContentView: View {
                     .opacity(section == "DJ" ? 1 : 0)
                     .allowsHitTesting(section == "DJ")
                     .accessibilityHidden(section != "DJ")
-                PlaylistView()
+                PlaylistView(djModel: model)
                     .opacity(section == "Liste" ? 1 : 0)
                     .allowsHitTesting(section == "Liste")
                     .accessibilityHidden(section != "Liste")
@@ -164,6 +164,15 @@ struct ContentView: View {
     }
 
     private var dj: some View {
+        GeometryReader { geometry in
+            ScrollView(.vertical) {
+                djContent
+                    .frame(minHeight: geometry.size.height, alignment: .top)
+            }
+        }
+    }
+
+    private var djContent: some View {
         VStack(spacing: 10) {
             HStack(alignment: .center) {
                 VStack(alignment: .leading, spacing: 2) {
@@ -192,9 +201,15 @@ struct ContentView: View {
                 MixerView(model: model, controls: model.mixerControls) { showAudio = true }
                 DeckView(label: "B", color: coral, deck: model.b, other: model.a, model: model) { showAudio = true }
             }
+            .fixedSize(horizontal: false, vertical: true)
             library
+                .frame(minHeight: showsColumns ? 420 : 240)
         }
         .padding(16)
+    }
+
+    private var showsColumns: Bool {
+        model.librarySort == .playlist && !model.playlistGroups.isEmpty
     }
 
     private var library: some View {
@@ -216,6 +231,18 @@ struct ContentView: View {
                 .help("Trier la bibliothèque par nom ou par BPM.")
                 Text("\(model.tracks.count) titres").font(.caption).foregroundStyle(.secondary)
             }
+            if showsColumns {
+                LibraryColumnsView(model: model)
+            } else {
+                libraryTable
+            }
+        }
+        .padding(16).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(card, in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private var libraryTable: some View {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("TITRE").frame(maxWidth: .infinity, alignment: .leading)
                 Text("DURÉE").frame(width: 65)
@@ -228,17 +255,108 @@ struct ContentView: View {
                 ScrollView {
                     LazyVStack(spacing: 3) {
                         ForEach(model.visibleTracks) { track in
-                            TrackRow(track: track, model: model).id(track.id)
+                            let group = model.playlistGroup(for: track)
+                            TrackRow(track: track, model: model, deckA: model.a, deckB: model.b)
+                                .padding(.leading, 10)
+                                .background(group?.color?.color.opacity(0.14) ?? Color.clear)
+                                .overlay(alignment: .leading) {
+                                    Rectangle().fill(group?.color?.color ?? Color.clear).frame(width: 5)
+                                }
+                                .id(track.id)
                         }
                     }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .layoutPriority(1)
+                .scrollIndicators(.visible)
+                .onChange(of: model.selectedTrackID) { id in
+                    if let id { proxy.scrollTo(id, anchor: .center) }
+                }
+            }
+        }
+    }
+}
+
+private struct LibraryColumnsView: View {
+    @ObservedObject var model: DJModel
+    @State private var first = 0
+
+    var body: some View {
+        let columns = model.visibleColumns
+        let start = min(first, max(0, columns.count - 2))
+        let end = min(start + 2, columns.count)
+
+        VStack(spacing: 8) {
+            HStack {
+                Button { first = start - 1 } label: { Image(systemName: "chevron.left").frame(width: 30) }
+                    .disabled(start == 0)
+                    .help("Colonne précédente")
+                    .accessibilityLabel("Colonne précédente")
+                Spacer()
+                Text(columns.isEmpty ? "Aucun morceau" : "Colonnes \(start + 1)–\(end) sur \(columns.count)")
+                    .font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button { first = start + 1 } label: { Image(systemName: "chevron.right").frame(width: 30) }
+                    .disabled(end >= columns.count)
+                    .help("Colonne suivante")
+                    .accessibilityLabel("Colonne suivante")
+            }
+            HStack(alignment: .top, spacing: 10) {
+                ForEach(columns[start..<end]) { column in
+                    columnView(column)
+                }
+                if end - start == 1 {
+                    Color.clear.frame(maxWidth: .infinity)
+                }
+            }
+        }
+        .onChange(of: model.libraryQuery) { _ in first = 0 }
+        .onChange(of: model.selectedTrackID) { id in
+            // Keeps the column of a track selected from the MIDI controller on screen.
+            guard let index = columns.firstIndex(where: { $0.tracks.contains { $0.id == id } }) else { return }
+            if index < start { first = index }
+            else if index >= start + 2 { first = index - 1 }
+        }
+    }
+
+    private func columnView(_ column: LibraryColumn) -> some View {
+        let color = column.group?.color?.color
+
+        return VStack(spacing: 6) {
+            HStack(spacing: 6) {
+                Circle().fill(color ?? Color.secondary).frame(width: 10, height: 10)
+                Text(column.group?.name ?? "Hors liste")
+                    .font(.system(size: 13, weight: .bold))
+                    .lineLimit(1)
+                Spacer()
+                Text("\(column.tracks.count) titres").font(.caption).foregroundStyle(.secondary)
+            }
+            Divider()
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 4) {
+                        ForEach(column.tracks) { track in
+                            TrackRow(track: track, model: model, deckA: model.a, deckB: model.b, compact: true)
+                                .id(track.id)
+                        }
+                    }
+                }
+                .scrollIndicators(.visible)
+                .onAppear {
+                    if let id = model.selectedTrackID { proxy.scrollTo(id, anchor: .center) }
                 }
                 .onChange(of: model.selectedTrackID) { id in
                     if let id { proxy.scrollTo(id, anchor: .center) }
                 }
             }
         }
-        .padding(16).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(card, in: RoundedRectangle(cornerRadius: 16))
+        .padding(10)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(color?.opacity(0.12) ?? Color.white.opacity(0.035), in: RoundedRectangle(cornerRadius: 10))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(color ?? Color.secondary.opacity(0.18), lineWidth: color == nil ? 1 : 2)
+        }
     }
 }
 
@@ -251,6 +369,7 @@ struct MixerView: View {
         VStack(spacing: 13) {
             Text("DJMAX · MIXER").font(.caption.bold()).tracking(2).foregroundStyle(brass)
             Image(systemName: "waveform.path").font(.system(size: 25)).foregroundStyle(.white.opacity(0.7))
+            SignalMeterView(meter: model.signalMeter)
             Spacer()
             Text("CASQUE").font(.system(size: 11, weight: .bold)).foregroundStyle(.secondary)
             Slider(value: $controls.headphoneVolume, in: 0...1)
@@ -274,6 +393,30 @@ struct MixerView: View {
     }
 }
 
+private struct SignalMeterView: View {
+    @ObservedObject var meter: SignalMeter
+
+    var body: some View {
+        VStack(spacing: 5) {
+            Text("SIGNAL").font(.system(size: 9, weight: .bold)).tracking(1).foregroundStyle(.secondary)
+            HStack(spacing: 3) {
+                ForEach(0..<12, id: \.self) { segment in
+                    let active = Double(segment + 1) / 12 <= meter.level
+                    let segmentColor: Color = segment >= 10 ? .red : (segment >= 8 ? .yellow : .green)
+                    RoundedRectangle(cornerRadius: 1)
+                        .fill(active ? segmentColor : segmentColor.opacity(0.16))
+                        .frame(width: 7, height: 12)
+                }
+            }
+            Text("\(Int(meter.level * 100)) %")
+                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                .foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 7)
+        .help("Niveau approximatif du mix, après les volumes et le crossfader ; la pré-écoute casque n’est pas incluse.")
+    }
+}
+
 struct TrackRow: View {
     private enum DurationState {
         case loading
@@ -283,85 +426,161 @@ struct TrackRow: View {
 
     let track: Track
     @ObservedObject var model: DJModel
+    @ObservedObject var deckA: Deck
+    @ObservedObject var deckB: Deck
+    var compact = false
     @State private var bpmText = ""
     @State private var bpmEdited = false
     @State private var confirmingRemoval = false
     @State private var duration: DurationState = .loading
 
-    var body: some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 5) {
-                    Text(track.name)
-                        .font(.system(size: 17, weight: .semibold))
-                        .lineLimit(1)
-                    if model.playedTrackIDs.contains(track.id) {
-                        Label("JOUÉ", systemImage: "checkmark.circle.fill")
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundStyle(Color(red: 0.55, green: 0.92, blue: 0.68))
-                            .fixedSize()
-                            .help("Joué au moins 15 secondes pendant ce set.")
-                    }
-                    if track.bpmIsEstimated == true {
-                        Text("AUTO").font(.system(size: 9, weight: .bold)).foregroundStyle(brass)
-                            .help("BPM estimé automatiquement : à vérifier.")
-                    }
-                }
-                if let error = model.bpmAnalysisErrors[track.id] {
-                    Text(error).font(.caption2).foregroundStyle(.orange).lineLimit(2)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
-            .onTapGesture { model.selectedTrackID = track.id }
-            Group {
-                switch duration {
-                case .loading:
-                    Text("…").help("Lecture de la durée du morceau.")
-                case .available(let seconds):
-                    Text(formatTime(seconds))
-                case .unavailable(let error):
-                    Text("—").help("Durée indisponible : \(error)")
-                }
-            }
-            .font(.system(.body, design: .monospaced))
-            .foregroundStyle(.secondary)
-            .frame(width: 65)
-            TextField("—", text: Binding(
-                get: { bpmText },
-                set: { value in
-                    bpmText = value
-                    bpmEdited = true
-                    model.cancelBPMCalculation(for: track.id, notice: "Calcul annulé : BPM en cours de modification.")
-                }
-            ))
-                .textFieldStyle(.roundedBorder).frame(width: 70)
-                .onSubmit { saveBPM() }
-                .help("Saisir le BPM puis appuyer sur Entrée. Vider pour effacer.")
-            Button {
-                guard !bpmEdited else {
-                    model.message = "Valide d’abord le BPM saisi avec Entrée."
-                    return
-                }
-                model.calculateBPM(for: track.id)
-            } label: {
-                Group {
-                    if model.calculatingBPM.contains(track.id) {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Text("Calculer")
-                    }
-                }.frame(width: 59)
-            }
-            .disabled(model.calculatingBPM.contains(track.id))
-            .help("Estimer le BPM à partir du fichier et remplacer la valeur actuelle.")
-            Button("AUTO") { model.selectedTrackID = track.id; model.loadAutomatically(track) }
-                .help("Charger sur la platine en pause ; A si les deux sont en pause.")
-            Button("A") { model.selectedTrackID = track.id; model.a.load(track) }.tint(cyan)
-            Button("B") { model.selectedTrackID = track.id; model.b.load(track) }.tint(coral)
-            Button { confirmingRemoval = true } label: { Image(systemName: "minus.circle") }
-                .help("Retirer de la bibliothèque")
+    private var automaticLoadTitle: String {
+        guard !deckA.playing || !deckB.playing else { return "AUTO · pause" }
+        return "AUTO → \(deckA.playing ? "B" : "A")"
+    }
+
+    private var automaticLoadHelp: String {
+        guard !deckA.playing || !deckB.playing else {
+            return "Les deux platines jouent. Mets-en une en pause avant le chargement automatique."
         }
+        let target = deckA.playing ? "B" : "A"
+        return "Charger automatiquement sur la platine \(target), disponible."
+    }
+
+    private func loadButtonTitle(for deck: Deck, other: Deck, label: String, otherLabel: String) -> String {
+        deck.playing && deck.track?.id != track.id && !other.playing ? "\(label) → \(otherLabel)" : label
+    }
+
+    private func loadButtonHelp(for deck: Deck, other: Deck, label: String, otherLabel: String) -> String {
+        guard deck.playing else { return "Charger ce morceau en pause sur la platine \(label)." }
+        guard deck.track?.id != track.id else { return "Ce morceau est déjà en lecture sur la platine \(label)." }
+        guard !other.playing else {
+            return "Les deux platines jouent. Mets-en une en pause avant de changer de piste."
+        }
+        return "La platine \(label) joue déjà ; ce morceau sera chargé sur la platine \(otherLabel)."
+    }
+
+    @ViewBuilder
+    private var layout: some View {
+        if compact {
+            VStack(alignment: .leading, spacing: 4) {
+                titleBlock
+                HStack(spacing: 6) {
+                    durationText.font(.system(.caption, design: .monospaced))
+                    bpmControls
+                    Spacer(minLength: 0)
+                    loadButtons
+                }
+                .controlSize(.small)
+            }
+            .padding(.horizontal, 6)
+        } else {
+            HStack {
+                titleBlock
+                durationText.frame(width: 65)
+                bpmControls
+                loadButtons
+            }
+        }
+    }
+
+    private var titleBlock: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 5) {
+                Text(track.name)
+                    .font(.system(size: compact ? 14 : 17, weight: .semibold))
+                    .lineLimit(1)
+                    .help(track.name)
+                if model.playedTrackIDs.contains(track.id) {
+                    Label("JOUÉ", systemImage: "checkmark.circle.fill")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(Color(red: 0.55, green: 0.92, blue: 0.68))
+                        .fixedSize()
+                        .help("Joué au moins 15 secondes pendant ce set.")
+                }
+                if track.bpmIsEstimated == true {
+                    Text("AUTO").font(.system(size: 9, weight: .bold)).foregroundStyle(brass)
+                        .help("BPM estimé automatiquement : à vérifier.")
+                }
+            }
+            if let error = model.bpmAnalysisErrors[track.id] {
+                Text(error).font(.caption2).foregroundStyle(.orange).lineLimit(2)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+        .onTapGesture { model.selectedTrackID = track.id }
+    }
+
+    private var durationText: some View {
+        Group {
+            switch duration {
+            case .loading:
+                Text("…").help("Lecture de la durée du morceau.")
+            case .available(let seconds):
+                Text(formatTime(seconds))
+            case .unavailable(let error):
+                Text("—").help("Durée indisponible : \(error)")
+            }
+        }
+        .font(.system(.body, design: .monospaced))
+        .foregroundStyle(.secondary)
+    }
+
+    @ViewBuilder
+    private var bpmControls: some View {
+        TextField(compact ? "BPM" : "—", text: Binding(
+            get: { bpmText },
+            set: { value in
+                bpmText = value
+                bpmEdited = true
+                model.cancelBPMCalculation(for: track.id, notice: "Calcul annulé : BPM en cours de modification.")
+            }
+        ))
+            .textFieldStyle(.roundedBorder).frame(width: compact ? 58 : 70)
+            .onSubmit { saveBPM() }
+            .help("Saisir le BPM puis appuyer sur Entrée. Vider pour effacer.")
+        Button {
+            guard !bpmEdited else {
+                model.message = "Valide d’abord le BPM saisi avec Entrée."
+                return
+            }
+            model.calculateBPM(for: track.id)
+        } label: {
+            Group {
+                if model.calculatingBPM.contains(track.id) {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Text("Calculer")
+                }
+            }.frame(width: 59)
+        }
+        .disabled(model.calculatingBPM.contains(track.id))
+        .help("Estimer le BPM à partir du fichier et remplacer la valeur actuelle.")
+    }
+
+    @ViewBuilder
+    private var loadButtons: some View {
+        Button(automaticLoadTitle) { model.selectedTrackID = track.id; model.loadAutomatically(track) }
+            .help(automaticLoadHelp)
+        Button(loadButtonTitle(for: deckA, other: deckB, label: "A", otherLabel: "B")) {
+            model.selectedTrackID = track.id
+            model.load(track, onto: deckA, label: "A")
+        }
+            .tint(cyan)
+            .help(loadButtonHelp(for: deckA, other: deckB, label: "A", otherLabel: "B"))
+        Button(loadButtonTitle(for: deckB, other: deckA, label: "B", otherLabel: "A")) {
+            model.selectedTrackID = track.id
+            model.load(track, onto: deckB, label: "B")
+        }
+            .tint(coral)
+            .help(loadButtonHelp(for: deckB, other: deckA, label: "B", otherLabel: "A"))
+        Button { confirmingRemoval = true } label: { Image(systemName: "minus.circle") }
+            .help("Retirer de la bibliothèque")
+    }
+
+    var body: some View {
+        layout
         .padding(.vertical, 4)
         .background(model.selectedTrackID == track.id ? cyan.opacity(0.15) : Color.clear, in: RoundedRectangle(cornerRadius: 5))
         .onAppear { bpmText = track.bpm.map { String(format: "%.1f", $0) } ?? "" }
@@ -414,18 +633,43 @@ struct DeckView: View {
                 .font(.system(size: 24, weight: .bold, design: .monospaced))
                 .foregroundStyle(color)
                 .frame(maxWidth: .infinity, alignment: .trailing)
-            Text(deck.track?.name ?? "Choisis un morceau")
-                .font(.system(size: 23, weight: .bold))
-                .lineLimit(1)
-                .help(deck.track?.name ?? "Choisis un morceau")
+            HStack(spacing: 8) {
+                Text(deck.track?.name ?? "Choisis un morceau")
+                    .font(.system(size: 23, weight: .bold))
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .help(deck.track?.name ?? "Choisis un morceau")
+                Label(deck.playing ? "EN LECTURE" : "DISPONIBLE",
+                      systemImage: deck.playing ? "waveform" : "checkmark.circle")
+                    .font(.system(size: 9, weight: .bold))
+                    .fixedSize()
+                    .foregroundStyle(deck.playing ? color : Color.secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background((deck.playing ? color : Color.secondary).opacity(0.14), in: Capsule())
+                    .help(deck.playing
+                          ? "Cette platine joue : les demandes de changement seront redirigées vers l’autre platine."
+                          : "Cette platine est disponible pour charger un morceau.")
+            }
             HStack(spacing: 15) {
                 VinylPlatter(deck: deck, color: color)
                 VStack(alignment: .leading, spacing: 8) {
                     Text("TEMPS RESTANT").font(.system(size: 10, weight: .bold)).tracking(1).foregroundStyle(.secondary)
-                    Text(deck.track == nil ? "--:--" : formatTime(ceil(max(0, deck.duration - deck.position) / deck.rate)))
+                    Text(deck.track == nil ? "--:--" : formatTime(ceil(deck.remainingSeconds)))
                         .font(.system(size: 29, weight: .bold, design: .monospaced))
-                        .foregroundStyle(brass)
+                        .foregroundStyle(deck.endingSoon ? Color.red : brass)
                         .help("Temps jusqu’à la fin du morceau au tempo actuel, hors répétitions de boucle.")
+                    if deck.endingSoon {
+                        TimelineView(.periodic(from: .now, by: 0.5)) { timeline in
+                            Label("FIN DANS MOINS DE 30 S", systemImage: "exclamationmark.triangle.fill")
+                                .font(.system(size: 11, weight: .black))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Color.red, in: Capsule())
+                                .opacity(Int(timeline.date.timeIntervalSinceReferenceDate * 2) % 2 == 0 ? 1 : 0.35)
+                        }
+                    }
                     Text("\(formatTime(deck.position)) / \(formatTime(deck.duration))").font(.caption.monospaced()).foregroundStyle(.secondary)
                     HStack {
                         Button(deck.playing ? "PAUSE" : "LECTURE") { deck.toggle() }
@@ -465,6 +709,7 @@ struct DeckView: View {
             WaveformView(deck: deck, color: color)
             Slider(value: Binding(get: { deck.position }, set: { deck.seek($0) }), in: 0...max(deck.duration, 0.01))
                 .tint(color).disabled(deck.track == nil)
+            FineSeekControl(deck: deck, color: color)
             HStack(spacing: 5) {
                 ForEach(0..<4, id: \.self) { slot in
                     Button {
@@ -492,7 +737,8 @@ struct DeckView: View {
         .padding(.horizontal, 7)
         .padding(.vertical, 5)
         .background(wood, in: RoundedRectangle(cornerRadius: 9))
-        .overlay(RoundedRectangle(cornerRadius: 9).stroke(brass.opacity(0.35), lineWidth: 1))
+        .overlay(RoundedRectangle(cornerRadius: 9).stroke(deck.endingSoon ? Color.red : brass.opacity(0.35),
+                                                          lineWidth: deck.endingSoon ? 4 : 1))
         .shadow(color: .black.opacity(0.5), radius: 6, y: 4)
     }
 
@@ -503,6 +749,68 @@ struct DeckView: View {
         }
     }
 
+}
+
+private struct FineSeekControl: View {
+    @ObservedObject var deck: Deck
+    let color: Color
+    @State private var origin: (trackID: String, position: Double)?
+    @GestureState private var translation: CGFloat = 0
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Text("CALAGE FIN").font(.system(size: 9, weight: .bold)).foregroundStyle(.secondary)
+            Button("−") { step(-0.1) }.help("Reculer de 0,1 seconde")
+            GeometryReader { geometry in
+                ZStack {
+                    Capsule().fill(Color.black.opacity(0.35)).frame(height: 4)
+                    Rectangle().fill(color.opacity(0.6)).frame(width: 1, height: 12)
+                    Capsule().fill(color).frame(width: 24, height: 14)
+                        .offset(x: min(max(translation, -max(0, geometry.size.width - 24) / 2),
+                                       max(0, geometry.size.width - 24) / 2))
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 1)
+                    .updating($translation) { value, state, _ in state = value.translation.width }
+                    .onChanged { value in
+                        guard let track = deck.track else { return }
+                        if origin == nil {
+                            if deck.playing { deck.refresh() }
+                            origin = (track.id, deck.position)
+                        }
+                        guard let origin, origin.trackID == track.id else { return }
+                        deck.fineSeek(DJMath.jogPosition(start: origin.position, translation: Double(value.translation.width),
+                                                        duration: deck.duration))
+                    }
+                    .onEnded { _ in
+                        deck.stopFineSeekPreview()
+                        origin = nil
+                    })
+            }
+            .frame(height: 22)
+            .help("Glisser à gauche ou à droite pour reculer ou avancer précisément : 80 points correspondent à une seconde.")
+            .accessibilityLabel("Déplacement fin")
+            .accessibilityValue(String(format: "%.1f secondes", deck.position))
+            .accessibilityAdjustableAction { direction in
+                switch direction {
+                case .increment: step(0.1)
+                case .decrement: step(-0.1)
+                @unknown default: break
+                }
+            }
+            Button("+") { step(0.1) }.help("Avancer de 0,1 seconde")
+        }
+        .buttonStyle(.borderless)
+        .disabled(deck.track == nil || deck.duration <= 0)
+        .onChange(of: deck.track?.id) { _ in origin = nil }
+        .onDisappear { deck.stopFineSeekPreview() }
+    }
+
+    private func step(_ seconds: Double) {
+        if deck.playing { deck.refresh() }
+        deck.fineSeek(deck.position + seconds)
+    }
 }
 
 struct VinylPlatter: View {
@@ -596,10 +904,10 @@ private struct WaveformDrawing: View, Equatable {
     let color: Color
     let draw: (inout GraphicsContext, CGSize) -> Void
 
-    init(deck: Deck, color: Color, visibleSeconds: Double? = nil,
+    init(deck: Deck, color: Color, position: Double? = nil, visibleSeconds: Double? = nil,
          draw: @escaping (inout GraphicsContext, CGSize) -> Void) {
         revision = deck.waveformRevision
-        position = deck.position
+        self.position = position ?? deck.position
         duration = deck.duration
         track = deck.track
         loop = deck.loopTimeRange
@@ -644,48 +952,63 @@ struct DetailedWaveformView: View {
                         Text(deck.track == nil ? "CHARGE UN MORCEAU" : deck.waveformStatus)
                             .font(.caption).foregroundStyle(.secondary).lineLimit(2)
                     } else {
-                        WaveformDrawing(deck: deck, color: color, visibleSeconds: visibleSeconds) { context, size in
-                            let start = deck.position - visibleSeconds / 2
-                            if let track = deck.track, let bpm = track.bpm, let offset = track.beatOffset,
-                               bpm.isFinite, offset.isFinite, (40...240).contains(bpm) {
-                                let period = 60 / bpm
-                                let first = Int(ceil((max(start, 0) - offset) / period))
-                                let last = Int(floor((min(start + visibleSeconds, deck.duration) - offset) / period))
-                                if first <= last {
-                                    for beat in first...last {
-                                        let x = size.width * (offset + Double(beat) * period - start) / visibleSeconds
-                                        context.fill(Path(CGRect(x: x, y: 0, width: 1, height: size.height)), with: .color(brass.opacity(0.55)))
+                        // `deck.position` moves a few times per second: the strip follows the screen instead.
+                        TimelineView(.animation(paused: !deck.playing)) { timeline in
+                            let position = deck.displayPosition(at: timeline.date)
+                            WaveformDrawing(deck: deck, color: color, position: position, visibleSeconds: visibleSeconds) { context, size in
+                                let start = position - visibleSeconds / 2
+                                if let track = deck.track, let bpm = track.bpm, let offset = track.beatOffset,
+                                   bpm.isFinite, offset.isFinite, (40...240).contains(bpm) {
+                                    let period = 60 / bpm
+                                    let first = Int(ceil((max(start, 0) - offset) / period))
+                                    let last = Int(floor((min(start + visibleSeconds, deck.duration) - offset) / period))
+                                    if first <= last {
+                                        for beat in first...last {
+                                            let x = size.width * (offset + Double(beat) * period - start) / visibleSeconds
+                                            context.fill(Path(CGRect(x: x, y: 0, width: 1, height: size.height)), with: .color(brass.opacity(0.55)))
+                                        }
                                     }
                                 }
-                            }
-                            let bars = max(1, Int(size.width / 2))
-                            let step = size.width / CGFloat(bars)
-                            if deck.duration > 0 {
-                                for bar in 0..<bars {
-                                    let t0 = start + Double(bar) / Double(bars) * visibleSeconds
-                                    let t1 = start + Double(bar + 1) / Double(bars) * visibleSeconds
-                                    guard t1 > 0, t0 < deck.duration else { continue }
-                                    let count = deck.waveform.count
-                                    let lower = min(count - 1, max(0, Int(max(t0, 0) / deck.duration * Double(count))))
-                                    let upper = min(count, max(lower + 1, Int(ceil(min(t1, deck.duration) / deck.duration * Double(count)))))
-                                    let peak = deck.waveform[lower..<upper].max() ?? 0
-                                    let height = max(1, CGFloat(peak) * (size.height - 10))
-                                    let rect = CGRect(x: CGFloat(bar) * step, y: (size.height - height) / 2,
-                                                      width: max(1, step - 0.6), height: height)
-                                    context.fill(Path(rect), with: .color(color.opacity(t0 <= deck.position ? 0.9 : 0.52)))
-                                }
-                                drawLoopHighlight(context: &context, size: size, loop: deck.loopTimeRange,
-                                                  start: start, duration: visibleSeconds)
-                                if let track = deck.track {
-                                    for cue in track.cues.compactMap({ $0 }) where cue >= start && cue <= start + visibleSeconds {
-                                        let x = size.width * (cue - start) / visibleSeconds
-                                        context.fill(Path(CGRect(x: x, y: 0, width: 2, height: size.height)), with: .color(.yellow))
+                                let waveform = deck.waveform
+                                let duration = deck.duration
+                                if duration > 0, !waveform.isEmpty {
+                                    // Bars belong to the track, not to the view: each keeps its height while it slides.
+                                    let bars = max(1, Int(size.width / 2))
+                                    let barWidth = max(1, size.width / CGFloat(bars) - 0.6)
+                                    let barSeconds = visibleSeconds / Double(bars)
+                                    let binsPerSecond = Double(waveform.count) / duration
+                                    let first = max(0, Int(floor(start / barSeconds)))
+                                    let last = min(Int(ceil(duration / barSeconds)) - 1,
+                                                   Int(floor((start + visibleSeconds) / barSeconds)))
+                                    var played = Path()
+                                    var upcoming = Path()
+                                    if first <= last {
+                                        for bar in first...last {
+                                            let time = Double(bar) * barSeconds
+                                            let lower = min(waveform.count - 1, Int(time * binsPerSecond))
+                                            let upper = min(waveform.count, max(lower + 1, Int(ceil((time + barSeconds) * binsPerSecond))))
+                                            let peak = waveform[lower..<upper].max() ?? 0
+                                            let height = max(1, CGFloat(peak) * (size.height - 10))
+                                            let rect = CGRect(x: size.width * (time - start) / visibleSeconds,
+                                                              y: (size.height - height) / 2, width: barWidth, height: height)
+                                            if time <= position { played.addRect(rect) } else { upcoming.addRect(rect) }
+                                        }
+                                    }
+                                    context.fill(played, with: .color(color.opacity(0.9)))
+                                    context.fill(upcoming, with: .color(color.opacity(0.52)))
+                                    drawLoopHighlight(context: &context, size: size, loop: deck.loopTimeRange,
+                                                      start: start, duration: visibleSeconds)
+                                    if let track = deck.track {
+                                        for cue in track.cues.compactMap({ $0 }) where cue >= start && cue <= start + visibleSeconds {
+                                            let x = size.width * (cue - start) / visibleSeconds
+                                            context.fill(Path(CGRect(x: x, y: 0, width: 2, height: size.height)), with: .color(.yellow))
+                                        }
                                     }
                                 }
+                                context.fill(Path(CGRect(x: size.width / 2 - 1, y: 0, width: 2, height: size.height)), with: .color(.white))
                             }
-                            context.fill(Path(CGRect(x: size.width / 2 - 1, y: 0, width: 2, height: size.height)), with: .color(.white))
+                            .equatable()
                         }
-                        .equatable()
                         .clipShape(RoundedRectangle(cornerRadius: 5))
                     }
                 }
@@ -693,7 +1016,7 @@ struct DetailedWaveformView: View {
                 .gesture(DragGesture(minimumDistance: 0).onEnded { value in
                     guard deck.duration > 0, geometry.size.width > 0 else { return }
                     let delta = (value.location.x / geometry.size.width - 0.5) * visibleSeconds
-                    deck.seek(deck.position + delta)
+                    deck.seek(deck.displayPosition(at: Date()) + delta)
                 })
             }
             .frame(height: 54)

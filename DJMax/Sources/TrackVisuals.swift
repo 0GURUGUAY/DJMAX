@@ -9,6 +9,7 @@ struct BeatEstimate {
 struct AudioAnalysis {
     let waveform: [Float]
     let beat: BeatEstimate?
+    let relativeLevel: Double
 }
 
 enum TrackVisuals {
@@ -68,8 +69,14 @@ enum TrackVisuals {
             frameCounts[index] > 0 ? Float(sqrt(value / Double(frameCounts[index]))) : 0
         }
         let beat = BeatDetector.estimate(energy: rms, duration: duration, preferredBPM: preferredBPM)
+        let meanSquare = zip(energy, frameCounts).reduce(0.0) { total, item in
+            total + item.0
+        } / Double(max(1, frameCounts.reduce(0, +)))
+        let levelDB = 20 * log10(max(1e-6, sqrt(meanSquare)))
+        let relativeLevel = min(1, max(0, (levelDB + 48) / 48))
         let maximum = peaks.max() ?? 0
-        return AudioAnalysis(waveform: maximum > 0 ? peaks.map { sqrt($0 / maximum) } : peaks, beat: beat)
+        return AudioAnalysis(waveform: maximum > 0 ? peaks.map { sqrt($0 / maximum) } : peaks,
+                             beat: beat, relativeLevel: relativeLevel)
     }
 
     static func artwork(url: URL) async throws -> Data? {

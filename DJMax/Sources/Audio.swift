@@ -22,11 +22,12 @@ struct LoopRegion {
 }
 
 enum LibrarySort: String, CaseIterable, Identifiable {
-    case added, nameAscending, nameDescending, bpmAscending, bpmDescending
+    case playlist, added, nameAscending, nameDescending, bpmAscending, bpmDescending
 
     var id: String { rawValue }
     var title: String {
         switch self {
+        case .playlist: return "Ordre de la Liste"
         case .added: return "Ordre d’ajout"
         case .nameAscending: return "Nom ↑"
         case .nameDescending: return "Nom ↓"
@@ -41,12 +42,22 @@ final class Deck: ObservableObject {
     @Published var playing = false {
         didSet {
             if playing != oldValue { onPlaybackStateChanged?() }
+            anchorPlayhead(at: position)
         }
     }
-    @Published var position: Double = 0
+    @Published var position: Double = 0 {
+        didSet { anchorPlayhead(at: position) }
+    }
     @Published var duration: Double = 0
+    /// Real time left at the current tempo.
+    var remainingSeconds: Double { max(0, duration - position) / rate }
+    /// A looping deck does not reach the end of its track.
+    var endingSoon: Bool { playing && loop == nil && duration > 0 && remainingSeconds < 30 }
     @Published var rate: Double = 1 {
-        didSet { pitch.rate = Float(rate) }
+        didSet {
+            pitch.rate = Float(rate)
+            anchorPlayhead(at: displayPosition(at: Date()))
+        }
     }
     @Published var volume: Double = 0.8 { didSet { updateVolume() } }
     @Published var low: Double = 0 { didSet { eq.bands[0].gain = Float(low) } }
@@ -61,6 +72,7 @@ final class Deck: ObservableObject {
     @Published var artwork: NSImage?
     @Published var artworkStatus = ""
     @Published var beatStatus = ""
+    private(set) var signalLevel = 0.0
     @Published private(set) var loop: LoopRegion?
     @Published var syncArmed = false
     var onBeatAnalysis: ((String, Double?, BeatEstimate?) -> Void)?
@@ -68,9 +80,13 @@ final class Deck: ObservableObject {
     var onPlaybackStateChanged: (() -> Void)?
     var onWillStart: (() -> Bool)?
     var onGainChanged: (() -> Void)?
+    var onSignalLevelChanged: (() -> Void)?
 
     private let engine: AVAudioEngine
-    private let player = AVAudioPlayerNode()
+    private let stream: DeckStream
+    private let source: AVAudioSourceNode
+    /// Converts the track's sample rate to the one used by the rest of the deck.
+    private let input = AVAudioMixerNode()
     private let pitch = AVAudioUnitTimePitch()
     private let eq = AVAudioUnitEQ(numberOfBands: 3)
     private let mixer = AVAudioMixerNode()
@@ -81,22 +97,26 @@ final class Deck: ObservableObject {
         guard sampleRate.isFinite, sampleRate > 0 else { return nil }
         return Double(loop.startFrame) / sampleRate..<Double(loop.endFrame) / sampleRate
     }
-    private var startFrame: AVAudioFramePosition = 0
-    private var generation = 0
+    private var playhead = Playhead()
     private var fade: Double = 1
     private var visualID = UUID()
     private var waveformTask: Task<Void, Never>?
     private var artworkTask: Task<Void, Never>?
-    private var loopBuffer: AVAudioPCMBuffer?
-    private var loopSourceBuffer: AVAudioPCMBuffer?
 
     init(engine: AVAudioEngine) {
         self.engine = engine
-        engine.attach(player)
+        let stream = DeckStream()
+        self.stream = stream
+        source = AVAudioSourceNode { isSilence, _, frameCount, output in
+            stream.render(frameCount, into: output, isSilence: isSilence)
+        }
+        engine.attach(source)
+        engine.attach(input)
         engine.attach(pitch)
         engine.attach(eq)
         engine.attach(mixer)
-        engine.connect(player, to: pitch, format: nil)
+        engine.connect(source, to: input, format: AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 2))
+        engine.connect(input, to: pitch, format: nil)
         engine.connect(pitch, to: eq, format: nil)
         engine.connect(eq, to: mixer, format: nil)
         engine.connect(mixer, to: engine.mainMixerNode, format: nil)
@@ -111,6 +131,36 @@ final class Deck: ObservableObject {
         eq.bands[2].frequency = 4000
         eq.bands[2].bypass = false
         updateVolume()
+        stream.onFinished { [weak self] in self?.refresh() }
+        installSignalMeter()
+    }
+
+    private func installSignalMeter() {
+        eq.installTap(onBus: 0, bufferSize: 2048, format: nil) { [weak self] buffer, _ in
+            guard let channels = buffer.floatChannelData else { return }
+            var squareSum = 0.0
+            var frameCount = 0
+            for channel in 0..<Int(buffer.format.channelCount) {
+                let samples = channels[channel]
+                for frame in 0..<Int(buffer.frameLength) {
+                    let sample = Double(samples[frame])
+                    squareSum += sample * sample
+                    frameCount += 1
+                }
+            }
+            guard frameCount > 0 else { return }
+            let rms = sqrt(squareSum / Double(frameCount))
+            guard rms.isFinite else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.signalLevel = rms
+                self.onSignalLevelChanged?()
+            }
+        }
+    }
+
+    deinit {
+        eq.removeTap(onBus: 0)
     }
 
     private func updateVolume() {
@@ -121,35 +171,46 @@ final class Deck: ObservableObject {
     func setFade(_ value: Double) { fade = value; updateVolume() }
 
     func connect(to node: AVAudioNode, bus: AVAudioNodeBus, format: AVAudioFormat) {
-        engine.disconnectNodeOutput(player)
+        eq.removeTap(onBus: 0)
+        engine.disconnectNodeOutput(input)
         engine.disconnectNodeOutput(pitch)
         engine.disconnectNodeOutput(eq)
-        engine.connect(player, to: pitch, format: format)
+        engine.connect(input, to: pitch, format: format)
         engine.connect(pitch, to: eq, format: format)
         engine.connect(eq, to: node, fromBus: 0, toBus: bus, format: format)
+        installSignalMeter()
     }
 
     func connectToMainMixer() {
-        engine.disconnectNodeOutput(player)
+        eq.removeTap(onBus: 0)
+        engine.disconnectNodeOutput(input)
         engine.disconnectNodeOutput(pitch)
         engine.disconnectNodeOutput(eq)
-        engine.connect(player, to: pitch, format: nil)
+        engine.connect(input, to: pitch, format: nil)
         engine.connect(pitch, to: eq, format: nil)
         engine.connect(eq, to: mixer, format: nil)
+        installSignalMeter()
     }
 
     func load(_ item: Track) {
         do {
             let newFile = try AVAudioFile(forReading: item.url)
-            guard newFile.length > 0, newFile.processingFormat.sampleRate > 0 else {
+            let format = newFile.processingFormat
+            guard newFile.length > 0, format.sampleRate > 0,
+                  format.commonFormat == .pcmFormatFloat32, !format.isInterleaved else {
                 throw NSError(domain: "DJMax", code: 1, userInfo: [NSLocalizedDescriptionKey: "Fichier audio vide ou invalide."])
             }
             stop()
             file = newFile
+            stream.load(newFile)
+            if source.outputFormat(forBus: 0).sampleRate != format.sampleRate,
+               let stereo = AVAudioFormat(standardFormatWithSampleRate: format.sampleRate, channels: 2) {
+                engine.disconnectNodeOutput(source)
+                engine.connect(source, to: input, format: stereo)
+            }
             track = item
-            duration = Double(newFile.length) / newFile.processingFormat.sampleRate
+            duration = Double(newFile.length) / format.sampleRate
             position = 0
-            startFrame = 0
             rate = 1
             error = nil
             loadVisuals(for: item.url)
@@ -159,23 +220,20 @@ final class Deck: ObservableObject {
     }
 
     func toggle() {
-        guard file != nil else { error = "Charge d’abord un morceau."; return }
+        guard let file else { error = "Charge d’abord un morceau."; return }
         if playing {
-            refresh()
-            player.pause()
+            position = min(duration, Double(stream.pause()) / file.processingFormat.sampleRate)
             playing = false
         } else {
             do {
                 if onWillStart?() == false { return }
                 if !engine.isRunning { try engine.start() }
-                if position >= duration { position = 0 }
+                if position >= duration { seek(0) }
                 if syncArmed, onSyncedStart?() != true { return }
-                if schedule(at: position) {
-                    player.play()
-                    playing = true
-                    syncArmed = false
-                    error = nil
-                }
+                stream.play(blocking: engine.isInManualRenderingMode && engine.manualRenderingMode == .offline)
+                playing = true
+                syncArmed = false
+                error = nil
             } catch {
                 self.error = "Démarrage audio impossible : \(error.localizedDescription)"
             }
@@ -183,13 +241,10 @@ final class Deck: ObservableObject {
     }
 
     func stop() {
-        generation += 1
-        player.stop()
+        stream.stop()
         playing = false
         position = 0
         loop = nil
-        loopBuffer = nil
-        loopSourceBuffer = nil
         syncArmed = false
     }
 
@@ -197,6 +252,7 @@ final class Deck: ObservableObject {
         stop()
         clearVisuals()
         file = nil
+        stream.load(nil)
         track = nil
         duration = 0
         rate = 1
@@ -277,17 +333,30 @@ final class Deck: ObservableObject {
     func seek(_ seconds: Double) {
         guard let file else { return }
         position = min(max(seconds, 0), duration)
-        if let loop {
-            let frame = AVAudioFramePosition(position * file.processingFormat.sampleRate)
-            if frame < loop.startFrame || frame >= loop.endFrame {
-                self.loop = nil
-                loopBuffer = nil
-                loopSourceBuffer = nil
-            }
+        let frame = AVAudioFramePosition(position * file.processingFormat.sampleRate)
+        if let loop, frame < loop.startFrame || frame >= loop.endFrame { self.loop = nil }
+        stream.seek(to: frame, keepingLoop: self.loop != nil)
+    }
+
+    func fineSeek(_ seconds: Double) {
+        guard let file else { return }
+        let previous = position
+        seek(seconds)
+        guard !playing, position != previous else { return }
+        do {
+            if onWillStart?() == false { return }
+            if !engine.isRunning { try engine.start() }
+            let sampleRate = file.processingFormat.sampleRate
+            try stream.preview(from: AVAudioFramePosition(previous * sampleRate),
+                               to: AVAudioFramePosition(position * sampleRate))
+            error = nil
+        } catch {
+            self.error = "Pré-écoute impossible : \(error.localizedDescription)"
         }
-        if playing {
-            if schedule(at: position) { player.play() }
-        }
+    }
+
+    func stopFineSeekPreview() {
+        stream.stopPreview()
     }
 
     func toggleLoop(_ beats: Int) {
@@ -302,12 +371,7 @@ final class Deck: ObservableObject {
         if playing { refresh() }
         if loop?.beats == beats {
             loop = nil
-            loopBuffer = nil
-            loopSourceBuffer = nil
-            if playing {
-                guard schedule(at: position) else { return }
-                player.play()
-            }
+            stream.releaseLoop()
             error = nil
             return
         }
@@ -340,30 +404,20 @@ final class Deck: ObservableObject {
             return
         }
 
-        let wasPlaying = playing
         do {
-            let source = try AVAudioFile(forReading: track.url)
-            guard source.processingFormat == file.processingFormat, source.length >= start + AVAudioFramePosition(frames) else {
+            let reader = try AVAudioFile(forReading: track.url)
+            guard reader.processingFormat == file.processingFormat, reader.length >= start + AVAudioFramePosition(frames) else {
                 throw NSError(domain: "DJMax", code: 4, userInfo: [NSLocalizedDescriptionKey: "Le fichier audio a changé depuis son chargement."])
             }
-            guard let buffer = AVAudioPCMBuffer(pcmFormat: source.processingFormat, frameCapacity: frames) else {
+            guard let buffer = AVAudioPCMBuffer(pcmFormat: reader.processingFormat, frameCapacity: frames) else {
                 throw NSError(domain: "DJMax", code: 2, userInfo: [NSLocalizedDescriptionKey: "Allocation audio impossible."])
             }
-            source.framePosition = start
-            try readLoop(from: source, into: buffer, frames: frames)
-            let converted = try convertLoopBuffer(buffer, to: player.outputFormat(forBus: 0))
-            if wasPlaying { refresh() }
-            let currentFrame = AVAudioFramePosition(position * sampleRate)
-            guard currentFrame < start + AVAudioFramePosition(frames) else {
+            reader.framePosition = start
+            try readLoop(from: reader, into: buffer, frames: frames)
+            guard stream.setLoop(start: start, buffer: buffer) else {
                 throw NSError(domain: "DJMax", code: 8, userInfo: [NSLocalizedDescriptionKey: "La lecture a dépassé la boucle pendant sa préparation. Réessaie."])
             }
-            loopSourceBuffer = buffer
-            loopBuffer = converted
             loop = LoopRegion(beats: beats, startFrame: start, frameCount: frames)
-            if wasPlaying {
-                guard schedule(at: position) else { return }
-                player.play()
-            }
             error = nil
         } catch {
             self.error = "Création de la boucle impossible : \(error.localizedDescription)"
@@ -403,110 +457,33 @@ final class Deck: ObservableObject {
         }
     }
 
-    private func convertLoopBuffer(_ source: AVAudioPCMBuffer, to format: AVAudioFormat) throws -> AVAudioPCMBuffer {
-        if source.format == format { return source }
-        let frameCount = (Double(source.frameLength) * format.sampleRate / source.format.sampleRate).rounded()
-        guard frameCount.isFinite, frameCount >= 1, frameCount <= Double(UInt32.max),
-              format.channelCount > 0 else {
-            throw NSError(domain: "DJMax", code: 5, userInfo: [NSLocalizedDescriptionKey: "Format de sortie audio invalide."])
-        }
-        let frames = AVAudioFrameCount(frameCount)
-        let bytesPerFrame = UInt64(format.streamDescription.pointee.mBytesPerFrame)
-            * UInt64(format.isInterleaved ? 1 : format.channelCount)
-        guard bytesPerFrame > 0, bytesPerFrame <= (64 * 1024 * 1024) / UInt64(frames),
-              let converted = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames),
-              let converter = AVAudioConverter(from: source.format, to: format) else {
-            throw NSError(domain: "DJMax", code: 6, userInfo: [NSLocalizedDescriptionKey: "Conversion de la boucle impossible pour cette sortie."])
-        }
-        converter.primeMethod = .none
-        var supplied = false
-        var conversionError: NSError?
-        let result = converter.convert(to: converted, error: &conversionError) { _, status in
-            if supplied {
-                status.pointee = .endOfStream
-                return nil
-            }
-            supplied = true
-            status.pointee = .haveData
-            return source
-        }
-        if let conversionError { throw conversionError }
-        guard result != .error, converted.frameLength == frames else {
-            throw NSError(domain: "DJMax", code: 7, userInfo: [NSLocalizedDescriptionKey: "Conversion incomplète de la boucle."])
-        }
-        return converted
-    }
-
-    @discardableResult
-    private func schedule(at seconds: Double) -> Bool {
-        guard let file else {
-            playing = false
-            error = "Charge d’abord un morceau."
-            return false
-        }
-        generation += 1
-        let current = generation
-        player.stop()
-        startFrame = min(AVAudioFramePosition(seconds * file.processingFormat.sampleRate), file.length)
-        if let loop {
-            guard let source = loopSourceBuffer, var buffer = loopBuffer else {
-                playing = false
-                error = "La boucle audio est indisponible."
-                return false
-            }
-            do {
-                if buffer.format != player.outputFormat(forBus: 0) {
-                    buffer = try convertLoopBuffer(source, to: player.outputFormat(forBus: 0))
-                    loopBuffer = buffer
-                }
-            } catch {
-                playing = false
-                self.error = "Conversion de la boucle impossible : \(error.localizedDescription)"
-                return false
-            }
-            startFrame = min(startFrame, loop.endFrame - 1)
-            if startFrame != loop.startFrame {
-                player.scheduleSegment(file, startingFrame: startFrame,
-                                       frameCount: AVAudioFrameCount(loop.endFrame - startFrame), at: nil)
-            }
-            player.scheduleBuffer(buffer, at: nil, options: .loops)
-            return true
-        }
-        let remaining = file.length - startFrame
-        guard remaining > 0 else { playing = false; return false }
-        let segmentStart = startFrame
-        // AVAudioFrameCount limits a single scheduled segment to roughly 24 hours at 48 kHz.
-        let frames = AVAudioFrameCount(min(remaining, AVAudioFramePosition(UInt32.max)))
-        player.scheduleSegment(file, startingFrame: startFrame, frameCount: frames, at: nil, completionCallbackType: .dataPlayedBack) { [weak self] _ in
-            DispatchQueue.main.async {
-                guard let self, self.generation == current else { return }
-                if segmentStart + AVAudioFramePosition(frames) < file.length {
-                    self.position = Double(segmentStart + AVAudioFramePosition(frames)) / file.processingFormat.sampleRate
-                    if self.schedule(at: self.position) { self.player.play() }
-                } else {
-                    self.position = self.duration
-                    self.playing = false
-                }
-            }
-        }
-        return true
-    }
-
     func refresh() {
-        guard playing, let file, let render = player.lastRenderTime,
-              render.isSampleTimeValid || render.isHostTimeValid,
-              let time = player.playerTime(forNodeTime: render) else { return }
-        let elapsed = max(0, Double(time.sampleTime) / time.sampleRate)
-        if let loop {
-            let sampleRate = file.processingFormat.sampleRate
-            let loopStart = Double(loop.startFrame) / sampleRate
-            let loopDuration = loopBuffer.map { Double($0.frameLength) / $0.format.sampleRate }
-                ?? Double(loop.frameCount) / sampleRate
-            let offset = Double(startFrame - loop.startFrame) / sampleRate + elapsed
-            position = loopStart + offset.truncatingRemainder(dividingBy: loopDuration)
+        guard playing, let file else { return }
+        let state = stream.state
+        if state.finished {
+            stream.pause()
+            position = duration
+            playing = false
         } else {
-            position = min(duration, Double(startFrame) / file.processingFormat.sampleRate + elapsed)
+            let reading = min(duration, Double(state.frame) / file.processingFormat.sampleRate)
+            var followed = playhead
+            followed.follow(reading, rate: rate, at: Date.timeIntervalSinceReferenceDate, loop: loopTimeRange)
+            position = reading
+            // Setting `position` restarts the estimate from the reading: keep the smoothed one.
+            playhead = followed
         }
+    }
+
+    /// `position` is only refreshed a few times per second. This estimate moves on in between, so
+    /// that a display drawn at screen rate scrolls evenly.
+    func displayPosition(at date: Date) -> Double {
+        guard playing else { return position }
+        let estimate = playhead.position(at: date.timeIntervalSinceReferenceDate, loop: loopTimeRange)
+        return min(duration, max(0, estimate))
+    }
+
+    private func anchorPlayhead(at position: Double) {
+        playhead.set(position, rate: playing ? rate : 0, at: Date.timeIntervalSinceReferenceDate)
     }
 }
 
@@ -517,10 +494,22 @@ final class MixerControls: ObservableObject {
     var onHeadphoneVolumeChanged: (() -> Void)?
 }
 
+final class SignalMeter: ObservableObject {
+    @Published var level = 0.0
+}
+
+struct LibraryColumn: Identifiable {
+    let group: PlaylistGroup?
+    var tracks: [Track]
+    var id: UUID? { group?.id }
+}
+
 final class DJModel: ObservableObject {
     @Published var tracks: [Track] = []
     @Published var libraryQuery = ""
-    @Published var librarySort: LibrarySort = .added
+    @Published var librarySort: LibrarySort = .playlist
+    @Published private(set) var playlistGroups: [PlaylistGroup] = []
+    private var playlistPositions: [String: (rank: Int, group: PlaylistGroup)] = [:]
     @Published var selectedTrackID: String?
     var crossfader: Double {
         get { mixerControls.crossfader }
@@ -537,6 +526,7 @@ final class DJModel: ObservableObject {
     @Published private(set) var savedAudioRouting: SavedAudioRouting?
     @Published private(set) var cueA = false
     @Published private(set) var cueB = false
+    let signalMeter = SignalMeter()
     var headphoneVolume: Double {
         get { mixerControls.headphoneVolume }
         set { mixerControls.headphoneVolume = newValue }
@@ -563,6 +553,14 @@ final class DJModel: ObservableObject {
     var visibleTracks: [Track] {
         let visible = tracks.filter { libraryQuery.isEmpty || $0.name.localizedCaseInsensitiveContains(libraryQuery) }
         guard librarySort != .added else { return visible }
+        if librarySort == .playlist {
+            // Tracks outside the Liste keep their added order, after it.
+            return visible.enumerated().map { index, track in
+                (track: track, rank: playlistPositions[track.url.standardizedFileURL.path]?.rank ?? Int.max, index: index)
+            }
+            .sorted { ($0.rank, $0.index) < ($1.rank, $1.index) }
+            .map(\.track)
+        }
         return visible.sorted { left, right in
             if librarySort == .bpmAscending || librarySort == .bpmDescending {
                 switch (left.bpm, right.bpm) {
@@ -577,6 +575,48 @@ final class DJModel: ObservableObject {
             if comparison == .orderedSame { return left.id < right.id }
             return librarySort == .nameDescending ? comparison == .orderedDescending : comparison == .orderedAscending
         }
+    }
+
+    /// Mirrors the Liste columns, adding to the library the songs that newly appear in it.
+    func showPlaylist(_ groups: [PlaylistGroup]) {
+        guard groups != playlistGroups else { return }
+        let known = Set(playlistGroups.flatMap(\.paths))
+        var present = Set(tracks.map { $0.url.standardizedFileURL.path })
+        var positions: [String: (rank: Int, group: PlaylistGroup)] = [:]
+        var added: [Track] = []
+        var rank = 0
+        for group in groups {
+            for path in group.paths {
+                if positions[path] == nil { positions[path] = (rank, group) }
+                rank += 1
+                if !known.contains(path), present.insert(path).inserted {
+                    added.append(Track(url: URL(fileURLWithPath: path)))
+                }
+            }
+        }
+        playlistPositions = positions
+        playlistGroups = groups
+        guard !added.isEmpty else { return }
+        tracks.append(contentsOf: added)
+        save()
+    }
+
+    func playlistGroup(for track: Track) -> PlaylistGroup? {
+        playlistPositions[track.url.standardizedFileURL.path]?.group
+    }
+
+    /// Visible tracks cut into the Liste columns; songs outside the Liste form a last column.
+    var visibleColumns: [LibraryColumn] {
+        var columns: [LibraryColumn] = []
+        for track in visibleTracks {
+            let group = playlistGroup(for: track)
+            if let last = columns.indices.last, columns[last].group?.id == group?.id {
+                columns[last].tracks.append(track)
+            } else {
+                columns.append(LibraryColumn(group: group, tracks: [track]))
+            }
+        }
+        return columns
     }
 
     func moveSelection(_ direction: Int) {
@@ -598,7 +638,36 @@ final class DJModel: ObservableObject {
             message = "Sélectionne d’abord un morceau visible dans la bibliothèque."
             return
         }
-        deck.load(track)
+        load(track, onto: deck, label: deck === a ? "A" : "B")
+    }
+
+    func load(_ track: Track, onto deck: Deck, label: String) {
+        var targetDeck = deck
+        var targetLabel = label
+        if deck.playing {
+            guard deck.track?.id != track.id else {
+                message = "« \(track.name) » est déjà en lecture sur la platine \(label)."
+                return
+            }
+            let otherDeck = deck === a ? b : a
+            guard !otherDeck.playing else {
+                message = "Les deux platines jouent : mets-en une en pause avant de changer de piste."
+                return
+            }
+            targetDeck = otherDeck
+            targetLabel = targetDeck === a ? "A" : "B"
+        }
+
+        targetDeck.load(track)
+        if let error = targetDeck.error {
+            message = error
+        } else if targetDeck.track?.id == track.id {
+            if targetDeck === deck {
+                message = "« \(track.name) » chargé en pause sur la platine \(targetLabel). Appuie sur Lecture pour démarrer."
+            } else {
+                message = "La platine \(label) joue déjà : « \(track.name) » chargé en pause sur la platine \(targetLabel)."
+            }
+        }
     }
 
     func loadAutomatically(_ track: Track) {
@@ -607,10 +676,7 @@ final class DJModel: ObservableObject {
             return
         }
         let deck = !a.playing ? a : b
-        deck.load(track)
-        if deck.error == nil && deck.track?.id == track.id {
-            message = "« \(track.name) » chargé en pause sur la platatine \(deck === a ? "A" : "B")."
-        }
+        load(track, onto: deck, label: deck === a ? "A" : "B")
     }
 
     func loadSelectedAutomatically() {
@@ -642,8 +708,16 @@ final class DJModel: ObservableObject {
         b.onBeatAnalysis = { [weak self] id, preferred, estimate in self?.applyBeatAnalysis(id, preferred: preferred, estimate: estimate) }
         a.onPlaybackStateChanged = { [weak self] in self?.accountForPlayback() }
         b.onPlaybackStateChanged = { [weak self] in self?.accountForPlayback() }
-        a.onGainChanged = { [weak self] in self?.updateHeadphoneLevels() }
-        b.onGainChanged = { [weak self] in self?.updateHeadphoneLevels() }
+        a.onGainChanged = { [weak self] in
+            self?.updateHeadphoneLevels()
+            self?.updateCombinedSignalLevel()
+        }
+        b.onGainChanged = { [weak self] in
+            self?.updateHeadphoneLevels()
+            self?.updateCombinedSignalLevel()
+        }
+        a.onSignalLevelChanged = { [weak self] in self?.updateCombinedSignalLevel() }
+        b.onSignalLevelChanged = { [weak self] in self?.updateCombinedSignalLevel() }
         a.onWillStart = { [weak self] in self?.canStartAudio() ?? false }
         b.onWillStart = { [weak self] in self?.canStartAudio() ?? false }
         a.onSyncedStart = { [weak self] in
@@ -679,11 +753,22 @@ final class DJModel: ObservableObject {
         engine.stop()
     }
 
+    private func updateCombinedSignalLevel() {
+        let left = a.signalLevel * a.mainGain
+        let right = b.signalLevel * b.mainGain
+        let rms = hypot(left, right)
+        signalMeter.level = rms > 0 ? min(1, max(0, (20 * log10(rms) + 48) / 48)) : 0
+    }
+
     func refreshPlayback() {
         if headphoneEnabled && !validateHeadphoneDevice() { return }
         a.refresh()
         b.refresh()
         accountForPlayback()
+        if !a.playing && !b.playing {
+            signalMeter.level *= 0.82
+            if signalMeter.level < 0.01 { signalMeter.level = 0 }
+        }
     }
 
     /// Applies the amplifier and headphone outputs, replacing any routing already active.
@@ -893,6 +978,7 @@ final class DJModel: ObservableObject {
         do {
             let urls = try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles])
             let formats = Set(["wav", "aiff", "aif", "mp3", "m4a", "aac", "caf"])
+            let removed = pruneMissingTracks(in: url)
             var added = 0
             for url in urls.sorted(by: { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }) {
                 guard formats.contains(url.pathExtension.lowercased()),
@@ -902,8 +988,103 @@ final class DJModel: ObservableObject {
                 added += 1
             }
             save()
-            message = "\(added) morceau(x) ajouté(s). Les sous-dossiers ne sont pas parcourus."
+            message = removed == 0
+                ? "\(added) morceau(x) ajouté(s). Les sous-dossiers ne sont pas parcourus."
+                : "\(added) morceau(x) ajouté(s), \(removed) ancienne(s) entrée(s) supprimée(s)."
         } catch { message = "Lecture du dossier impossible : \(error.localizedDescription)" }
+    }
+
+    @discardableResult
+    func pruneMissingTracks(in folder: URL) -> Int {
+        let folderPath = folder.standardizedFileURL.path
+        let missing = tracks.filter {
+            $0.url.deletingLastPathComponent().standardizedFileURL.path == folderPath &&
+                !FileManager.default.fileExists(atPath: $0.url.path)
+        }
+        guard !missing.isEmpty else { return 0 }
+
+        let missingIDs = Set(missing.map(\.id))
+        for id in missingIDs {
+            cancelBPMCalculation(for: id)
+            bpmAnalysisErrors.removeValue(forKey: id)
+            playedTrackIDs.remove(id)
+            activeTrackIDs.remove(id)
+            playedSeconds.removeValue(forKey: id)
+        }
+        tracks.removeAll { missingIDs.contains($0.id) }
+        if let selectedTrackID, missingIDs.contains(selectedTrackID) {
+            self.selectedTrackID = nil
+        }
+        return missing.count
+    }
+
+    func synchronizeRenamedPlaylist(from original: [PlaylistFile], to renamed: [PlaylistFile], in folder: URL) {
+        let folderPath = folder.standardizedFileURL.path
+        guard original.count == renamed.count,
+              original.allSatisfy({ $0.url.deletingLastPathComponent().standardizedFileURL.path == folderPath }),
+              renamed.allSatisfy({ $0.url.deletingLastPathComponent().standardizedFileURL.path == folderPath }) else {
+            message = "Bibliothèque DJ non synchronisée : liste de fichiers incohérente."
+            return
+        }
+
+        let originalPaths = Set(original.map { $0.url.standardizedFileURL.path })
+        let renamedPaths = Set(renamed.map { $0.url.standardizedFileURL.path })
+        let oldTracks = tracks
+        let firstFolderIndex = oldTracks.firstIndex {
+            $0.url.deletingLastPathComponent().standardizedFileURL.path == folderPath
+        } ?? oldTracks.endIndex
+
+        func shouldKeep(_ track: Track) -> Bool {
+            let path = track.url.standardizedFileURL.path
+            guard track.url.deletingLastPathComponent().standardizedFileURL.path == folderPath else { return true }
+            guard !originalPaths.contains(path), !renamedPaths.contains(path) else { return false }
+            return FileManager.default.fileExists(atPath: track.url.path)
+        }
+
+        var idMapping: [String: String] = [:]
+        let refreshedTracks = zip(original, renamed).map { oldFile, newFile -> Track in
+            let oldPath = oldFile.url.standardizedFileURL.path
+            let newPath = newFile.url.standardizedFileURL.path
+            let previous = oldTracks.first { $0.url.standardizedFileURL.path == oldPath }
+                ?? oldTracks.first { $0.url.standardizedFileURL.path == newPath }
+            var refreshed = Track(url: newFile.url)
+            refreshed.bpm = previous?.bpm ?? newFile.bpm
+            refreshed.cues = previous?.cues ?? refreshed.cues
+            refreshed.beatOffset = previous?.beatOffset
+            refreshed.bpmIsEstimated = previous?.bpmIsEstimated ?? (newFile.bpm == nil ? nil : true)
+            refreshed.beatIsManual = previous?.beatIsManual
+            idMapping[oldPath] = refreshed.id
+            idMapping[newPath] = refreshed.id
+            if let previous { idMapping[previous.id] = refreshed.id }
+            return refreshed
+        }
+
+        for (oldID, newID) in idMapping where oldID != newID {
+            cancelBPMCalculation(for: oldID)
+            if playedTrackIDs.remove(oldID) != nil { playedTrackIDs.insert(newID) }
+            if activeTrackIDs.remove(oldID) != nil { activeTrackIDs.insert(newID) }
+            if let seconds = playedSeconds.removeValue(forKey: oldID) { playedSeconds[newID] = seconds }
+            if let error = bpmAnalysisErrors.removeValue(forKey: oldID) { bpmAnalysisErrors[newID] = error }
+        }
+
+        let insertionIndex = oldTracks.prefix(upTo: firstFolderIndex).filter(shouldKeep).count
+        tracks = oldTracks.filter(shouldKeep)
+        tracks.insert(contentsOf: refreshedTracks, at: min(insertionIndex, tracks.count))
+
+        if let selectedTrackID, let newID = idMapping[selectedTrackID] {
+            self.selectedTrackID = newID
+        } else if let selectedTrackID, !tracks.contains(where: { $0.id == selectedTrackID }) {
+            self.selectedTrackID = nil
+        }
+        for deck in [a, b] {
+            guard let currentID = deck.track?.id,
+                  let newID = idMapping[currentID],
+                  let refreshed = refreshedTracks.first(where: { $0.id == newID }) else { continue }
+            deck.track = refreshed
+        }
+
+        guard save() else { return }
+        message = "Bibliothèque DJ synchronisée avec la liste renommée."
     }
 
     func setBPM(_ bpm: Double?, for id: String) {
